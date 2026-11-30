@@ -70,6 +70,11 @@ APP_ALIAS = {
     "Discord.Discord": "Discord",
     "SlackTechnologies.Slack": "Slack",
     "zoom.us": "Zoom",
+    "powershell": "PowerShell",
+    "pwsh": "PowerShell",
+    "windowsterminal": "终端",
+    "explorer": "文件资源管理器",
+    "cmd": "命令提示符",
 }
 
 # 自己发的通知不回读，避免设备上出现 VibeBoard 自己的提示
@@ -102,14 +107,19 @@ def _clean(text, limit):
 
 
 def app_name(primary_id):
-    """把 ``OpenAI.Codex_2p2nqsd0c76g0!App`` 变成 ``Codex``。"""
+    """把 ``OpenAI.Codex_2p2nqsd0c76g0!App`` 变成 ``Codex``。
+
+    Win32 应用的 AUMID 可能是一整条路径（``...\\WindowsPowerShell\\v1.0\\powershell.exe``），
+    这种情况取文件名去掉 ``.exe``。
+    """
     raw = (primary_id or "").strip()
     if not raw:
         return "Windows"
     base = raw.split("!")[0]
     base = re.sub(r"_[a-z0-9]{8,}$", "", base, flags=re.I)
-    if base in APP_ALIAS:
-        return APP_ALIAS[base]
+    if "\\" in base or "/" in base:
+        leaf = re.split(r"[\\/]", base)[-1]
+        base = re.sub(r"\.exe$", "", leaf, flags=re.I) or base
     low = base.lower()
     for key, name in APP_ALIAS.items():
         if low == key.lower():
