@@ -3,6 +3,8 @@
 把本机所有 AI 编程助手的状态，投到桌面上的一块 3.5 英寸小屏上。
 抬眼就知道：**谁在干活、谁在等你确认、谁挂了、谁刚做完**。
 
+[在线主页](https://truewangsyutung.github.io/vibeboard/) · [下载 Windows 版](https://github.com/trueWangSyutung/VibeBoard-Release/releases/latest/download/VibeBoard.exe) · [技术文档](docs/技术文档.md) · [源码](https://github.com/trueWangSyutung/vibeboard)
+
 ```
 ┌──────────────────────────────────────────────────────────────┐
 │  Codex / Claude Code / Kimi / 通义灵码 / Trae / Qoder / Cursor │
@@ -53,7 +55,7 @@
 
 ### 方式一：直接用打包好的程序（推荐）
 
-双击 `pc\dist\VibeBoard.exe`：
+双击 `pc\dist\VibeBoard.exe`（或从 [Release](https://github.com/trueWangSyutung/VibeBoard-Release/releases/latest) 下载）：
 
 1. 面板打开，右下角出现托盘图标；
 2. 插上小屏（USB 接 ESP32-S3 原生 USB 口），侧栏灯变绿即连上；
