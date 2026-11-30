@@ -41,7 +41,7 @@ except Exception:
     HAS_PIL = False
 
 APP_NAME = "VibeBoard"
-APP_VER = "1.1"
+APP_VER = "1.2"
 
 FONT = "Microsoft YaHei UI"
 FONT_DISPLAY = "Segoe UI Variable Display"
@@ -1405,19 +1405,25 @@ class NotifDialog(tk.Toplevel):
                      font=(FONT, 9)).pack(pady=(dp(6), 0))
             return
 
+        read_ts = float(n.get("read_ts") or 0)
         for it in items:
+            fresh = float(it.get("ts") or 0) > read_ts
             card = Card(self.area.inner, t, fill=t.card, radius=10, pad=14)
             card.pack(fill="x", pady=(0, dp(8)), padx=dp(2))
             top = tk.Frame(card.body, bg=t.card)
             top.pack(fill="x")
-            tk.Label(top, text=it.get("app") or "Windows", bg=t.card, fg=t.text,
+            tk.Label(top, text=("● " if fresh else "") + (it.get("app") or "Windows"),
+                     bg=t.card, fg=t.caution if fresh else t.text,
                      font=(FONT, 10, "bold")).pack(side="left")
             tk.Label(top, text=ago(it.get("ts")), bg=t.card, fg=t.text3,
                      font=(FONT, 8)).pack(side="right")
             title = it.get("title") or ""
             body = it.get("body") or ""
+            if title.strip().lower() == (it.get("app") or "").strip().lower():
+                title = ""      # 标题就是应用名，别重复显示
             if title:
-                tk.Label(card.body, text=title, bg=t.card, fg=t.text2,
+                tk.Label(card.body, text=title, bg=t.card,
+                         fg=t.text if fresh else t.text2,
                          font=(FONT, 9), anchor="w", justify="left",
                          wraplength=dp(520)).pack(fill="x", pady=(dp(4), 0))
             if body:

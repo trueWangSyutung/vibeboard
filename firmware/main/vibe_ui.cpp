@@ -74,7 +74,11 @@ static lv_obj_t *s_settings;
 static lv_obj_t *s_notifications;
 static lv_obj_t *s_notification_badge;
 static lv_obj_t *s_notification_status;
-static lv_obj_t *s_notification_items[4];
+static lv_obj_t *s_notification_rows[4];
+static lv_obj_t *s_notification_bars[4];
+static lv_obj_t *s_notification_titles[4];
+static lv_obj_t *s_notification_bodies[4];
+static lv_obj_t *s_notification_apps[4];
 static lv_obj_t *s_brightness_slider;
 static lv_obj_t *s_brightness_label;
 static lv_obj_t *s_usage_label;
@@ -469,35 +473,89 @@ static void build_notifications(void)
     lv_obj_set_pos(s_notification_status, 20, 57);
     for (int i = 0; i < 4; ++i) {
         lv_obj_t *row = new_obj(s_notifications);
-        fill_rect(row, 20, 90 + i * 49, 440, 44, C_PANEL, 5, LV_OPA_COVER);
-        lv_obj_t *label = new_label(row, &vf_16, C_TEXT, "");
-        lv_obj_set_pos(label, 10, 13);
-        lv_obj_set_width(label, 420);
-        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
-        s_notification_items[i] = label;
+        fill_rect(row, 20, 82 + i * 56, 440, 54, C_PANEL, 5, LV_OPA_COVER);
+
+        lv_obj_t *bar = new_obj(row);
+        fill_rect(bar, 0, 0, 4, 54, C_ORANGE, 0, LV_OPA_COVER);
+        lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_t *title = new_label(row, &vf_16, C_TEXT, "");
+        lv_obj_set_pos(title, 16, 7);
+        lv_obj_set_width(title, 306);
+        lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+
+        lv_obj_t *body = new_label(row, &vf_12, C_MUTED, "");
+        lv_obj_set_pos(body, 16, 31);
+        lv_obj_set_width(body, 306);
+        lv_label_set_long_mode(body, LV_LABEL_LONG_DOT);
+
+        lv_obj_t *app = new_label(row, &vf_12, C_DIM, "");
+        lv_obj_set_pos(app, 330, 9);
+        lv_obj_set_width(app, 96);
+        lv_obj_set_style_text_align(app, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_long_mode(app, LV_LABEL_LONG_DOT);
+
+        s_notification_rows[i]   = row;
+        s_notification_bars[i]   = bar;
+        s_notification_titles[i] = title;
+        s_notification_bodies[i] = body;
+        s_notification_apps[i]   = app;
     }
+}
+
+static const int64_t NOTICE_NEW_WINDOW = 120;   // 秒：新通知高亮时长
+
+static bool notice_is_new(const VibeSnapshot &snap, const VibeNotice &n)
+{
+    if (n.ts <= 0 || snap.ts <= 0) return false;
+    const int64_t age = snap.ts - n.ts;
+    return age >= -5 && age <= NOTICE_NEW_WINDOW;
 }
 
 static void render_notifications(const VibeSnapshot &snap, bool connected)
 {
     const int count = connected ? snap.notification_count : -1;
+
+    int fresh = 0;
     if (count >= 0) {
-        lv_label_set_text_fmt(s_notification_badge, "通知 %d", count);
-        lv_label_set_text_fmt(s_notification_status, "通知中心 · %d 条", count);
+        for (const auto &n : snap.notifications) {
+            if (notice_is_new(snap, n)) fresh++;
+        }
+        lv_label_set_text_fmt(s_notification_badge, fresh > 0 ? "通知 %d*" : "通知 %d", count);
+        if (fresh > 0) {
+            lv_label_set_text_fmt(s_notification_status, "通知中心 · %d 条 · %d 条新", count, fresh);
+            lv_obj_set_style_text_color(s_notification_status, lv_color_hex(C_ORANGE), 0);
+        } else {
+            lv_label_set_text_fmt(s_notification_status, "通知中心 · %d 条", count);
+            lv_obj_set_style_text_color(s_notification_status, lv_color_hex(C_MUTED), 0);
+        }
     } else {
         lv_label_set_text(s_notification_badge, "通知");
         lv_label_set_text(s_notification_status, connected ? "通知同步未开启" : "等待 PC 连接");
+        lv_obj_set_style_text_color(s_notification_status, lv_color_hex(C_MUTED), 0);
     }
+
     for (size_t i = 0; i < 4; ++i) {
-        lv_obj_t *label = s_notification_items[i];
-        lv_obj_t *row = lv_obj_get_parent(label);
+        lv_obj_t *row = s_notification_rows[i];
         if (count < 0 || i >= snap.notifications.size()) {
             lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
             continue;
         }
-        const auto &entry = snap.notifications[i];
-        lv_label_set_text(label, (entry.second.empty() ? entry.first
-                                     : entry.first + " · " + entry.second).c_str());
+        const VibeNotice &n = snap.notifications[i];
+        const bool is_new = notice_is_new(snap, n);
+
+        lv_label_set_text(s_notification_titles[i], n.title.empty() ? n.app.c_str() : n.title.c_str());
+        lv_label_set_text(s_notification_bodies[i], n.body.c_str());
+        lv_label_set_text(s_notification_apps[i], n.title.empty() ? "" : n.app.c_str());
+
+        lv_obj_set_style_bg_color(row, lv_color_hex(is_new ? C_FOCUS_BG : C_PANEL), 0);
+        lv_obj_set_style_text_color(s_notification_titles[i],
+                                    lv_color_hex(is_new ? C_ORANGE : C_TEXT), 0);
+        if (is_new) {
+            lv_obj_clear_flag(s_notification_bars[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_notification_bars[i], LV_OBJ_FLAG_HIDDEN);
+        }
         lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
     }
 }
@@ -855,7 +913,8 @@ void vibe_ui_refresh(void)
     sig += snap.usage_date + "|" + std::to_string(snap.tokens) + "|" + std::to_string(snap.calls);
     sig += "|" + std::to_string(snap.notification_count);
     for (const auto &entry : snap.notifications) {
-        sig += "\x1f" + entry.first + "\x1f" + entry.second;
+        sig += "\x1f" + entry.app + "\x1f" + entry.title + "\x1f" + entry.body
+             + "\x1f" + std::to_string(entry.ts);
     }
     sig += "|";
     sig += std::to_string(s_focus_idx);

@@ -35,6 +35,8 @@ APP_ALIAS = {
     "OpenAI.ChatGPT": "ChatGPT",
     "Anthropic.Claude": "Claude",
     "WorkBuddy.WorkBuddy": "WorkBuddy",
+    "com.alibaba.alimail": "阿里邮箱",
+    "com.alibaba.alimail.standard": "阿里邮箱",
     "Microsoft.WindowsTerminal": "终端",
     "Microsoft.Windows.Explorer": "文件资源管理器",
     "Windows.Defender.SecurityCenter": "Windows 安全中心",
@@ -347,8 +349,18 @@ class NotifyCenter:
         with self._lock:
             if not self.ok:
                 return None
-            items = [{"app": _clean(e["app"], 30), "title": _clean(e["title"], 55)}
-                     for e in self.items[:DEVICE_ITEMS] if e["app"]]
+            items = []
+            for e in self.items[:DEVICE_ITEMS]:
+                app = _clean(e["app"], 30)
+                if not app:
+                    continue
+                title = _clean(e["title"], 55)
+                # 有些应用把标题写成自己的名字（比如邮件客户端），去掉避免和小屏上的应用名重复
+                if title.strip().lower() == app.strip().lower():
+                    title = ""
+                items.append({"app": app, "title": title,
+                              "body": _clean(e["body"], 70),
+                              "ts": int(e.get("ts") or 0)})
             return {"count": min(self.count, 9999), "items": items}
 
     def mark_read(self):

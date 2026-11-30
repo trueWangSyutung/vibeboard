@@ -84,6 +84,13 @@ static void feed_bytes(const char *data, int len, char *line, size_t *line_len)
                 vibe_board_sync_rtc(snap.ts);
                 const int64_t timestamp = snap.ts;
                 const bool has_notifications = snap.notification_count >= 0;
+                static int last_notif_count = -2;
+                if (has_notifications && snap.notification_count != last_notif_count) {
+                    last_notif_count = snap.notification_count;
+                    ESP_LOGI(TAG, "通知 %d 条，最新：%s · %s", last_notif_count,
+                             snap.notifications.empty() ? "-" : snap.notifications[0].app.c_str(),
+                             snap.notifications.empty() ? "" : snap.notifications[0].title.c_str());
+                }
                 store_snapshot(std::move(snap));
                 vibe_storage_save(line, n, timestamp, has_notifications);
             } else {

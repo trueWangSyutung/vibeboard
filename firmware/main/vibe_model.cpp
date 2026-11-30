@@ -63,8 +63,14 @@ bool vibe_parse_snapshot(const char *json, size_t len, VibeSnapshot *out)
             const cJSON *item;
             cJSON_ArrayForEach(item, items) {
                 if (snap.notifications.size() >= 4) break;
-                std::string app = json_str(item, "app");
-                if (!app.empty()) snap.notifications.emplace_back(std::move(app), json_str(item, "title"));
+                VibeNotice notice;
+                notice.app = json_str(item, "app");
+                if (notice.app.empty()) continue;
+                notice.title = json_str(item, "title");
+                notice.body  = json_str(item, "body");
+                const cJSON *nts = cJSON_GetObjectItemCaseSensitive(item, "ts");
+                if (cJSON_IsNumber(nts)) notice.ts = (int64_t)nts->valuedouble;
+                snap.notifications.push_back(std::move(notice));
             }
         }
     }

@@ -37,7 +37,7 @@ import agent_hub
 import notify_center
 import vibe_core
 
-SERVICE_VERSION = "1.2"
+SERVICE_VERSION = "1.3"
 DEFAULT_PORT = 8788
 PORT_SPAN = 12
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -248,6 +248,7 @@ class Service:
         self.hub = agent_hub.Hub(self.store, cfg_path=paths.data_dir() / "agents.json")
         self.hub.load()
         self.link = vibe_core.DeviceLink(self.store, interval=1.0)
+        self.link.on_log = self._device_log
         self.notify = notify_center.default()
         self.port = None
         self.server = None
@@ -387,9 +388,12 @@ class Service:
     def reset(self):
         self.store.reset()
 
+    def _device_log(self, text):
+        """设备通过 USB-Serial-JTAG 回传的日志，写进服务日志便于排障。"""
+        log.info("设备 %s", text)
+
     def _on_notification(self, item):
         log.info("新通知 %s · %s", item.get("app"), item.get("title"))
-
     def notifications(self, limit=30):
         return self.notify.state(limit=limit)
 

@@ -28,6 +28,13 @@ struct VibeAgent {
     VibeStatus  status = VibeStatus::Idle;
 };
 
+struct VibeNotice {
+    std::string app;
+    std::string title;
+    std::string body;
+    int64_t     ts = 0;      // 通知到达时间（Unix 秒），用来判断“新”
+};
+
 struct VibeSnapshot {
     int    version = 1;
     int64_t ts = 0;
@@ -35,7 +42,7 @@ struct VibeSnapshot {
     uint64_t calls = 0;
     std::string usage_date;
     int notification_count = -1;
-    std::vector<std::pair<std::string, std::string>> notifications;
+    std::vector<VibeNotice> notifications;
     std::vector<VibeAgent> agents;
     std::map<std::string, int> quota;   // 平台 -> 百分比
 };

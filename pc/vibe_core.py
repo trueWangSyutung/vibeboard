@@ -482,6 +482,28 @@ class SerialLink:
         self.ser = None
         self.fd = None
 
+    def read_lines(self):
+        """读设备回传的日志（USB-Serial-JTAG 是全双工，日志和数据同一个口）。"""
+        if not self.ser:
+            return []
+        try:
+            n = self.ser.in_waiting
+            if not n:
+                return []
+            data = self.ser.read(n)
+        except Exception:
+            return []
+        self._rx = getattr(self, "_rx", b"") + data
+        out = []
+        while b"\n" in self._rx:
+            line, self._rx = self._rx.split(b"\n", 1)
+            text = line.decode("utf-8", "replace").strip()
+            if text:
+                out.append(text)
+        if len(self._rx) > 8192:
+            self._rx = b""
+        return out
+
     @property
     def is_open(self):
         return bool(self.ser) or self.fd is not None
@@ -515,6 +537,7 @@ class DeviceLink(threading.Thread):
         self.error = ""
         self.frames = 0
         self._last_retry = 0.0
+        self.on_log = None          # 设备日志回调 (text)
 
     def run(self):
         while not self._stop.is_set():
@@ -534,6 +557,12 @@ class DeviceLink(threading.Thread):
                     self.state = "connected"
                     self.error = ""
                     self._emit()
+                for line in self.link.read_lines():
+                    if self.on_log:
+                        try:
+                            self.on_log(line)
+                        except Exception:
+                            pass
                 self._stop.wait(self.interval)
             except Exception as e:
                 self.link.close()

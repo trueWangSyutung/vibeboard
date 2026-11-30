@@ -176,6 +176,7 @@ VibeBoard.exe --uninstall   # 取消开机自启 + 停止
 
 - 不用 MSIX、不用测试证书、不用 `UserNotificationListener` 的授权弹窗——普通进程即可读取
 - 每 2.5 秒检查库文件变化，去重后保留最近 60 条；小屏只收最近 4 条
+- 小屏通知页显示「标题 + 正文」两行，2 分钟内到达的条目带橙色高亮条，状态栏徽标变成「通知 19*」
 - 应用名按 AUMID 映射成可读名（`OpenAI.Codex_2p2nqsd0c76g0!App` → `Codex`），自己发的通知会被过滤
 - 接口：`GET /api/notifications?limit=30`、`POST /api/notifications/read`、`POST /api/notifications/clear`
 - 面板「设备 · Windows 通知」里看完整列表，托盘菜单可一键标为已读
@@ -190,7 +191,7 @@ VibeBoard.exe --uninstall   # 取消开机自启 + 停止
 电脑端每秒推一行，设备端只看最后一帧：
 
 ```json
-{"v":1,"ts":1735689600,"agents":[{"id":"codex:my-app:s-001","name":"Codex","project":"my-app","status":"needs_you","meta":"已等待 12s","action":"需要你的授权","model":"gpt-5-codex"}],"quota":{},"notifications":{"count":14,"items":[{"app":"Codex","title":"Diagnose touch controller errors"}]}}
+{"v":1,"ts":1735689600,"agents":[{"id":"codex:my-app:s-001","name":"Codex","project":"my-app","status":"needs_you","meta":"已等待 12s","action":"需要你的授权","model":"gpt-5-codex"}],"quota":{},"notifications":{"count":14,"items":[{"app":"Codex","title":"Diagnose touch controller errors","body":"固件已重新烧录，校验通过","ts":1735689501}]}}
 ```
 
 | 字段 | 说明 |
@@ -201,7 +202,7 @@ VibeBoard.exe --uninstall   # 取消开机自启 + 停止
 | `agents[].status` | `idle` / `working` / `needs_you` / `error` / `done` |
 | `agents[].meta` | 卡片右上角的小字（时长、完成时间） |
 | `quota` | 平台 → 0-100，预留给额度显示 |
-| `notifications` | `{count, items[4]{app,title}}`；没读到就不带这个字段 |
+| `notifications` | `{count, items[4]{app,title,body,ts}}`；没读到就不带这个字段 |
 
 设备端 3 秒收不到合法帧就判链路断开。换 RP2040 / STM32 也一样，电脑端一行不用改。
 
