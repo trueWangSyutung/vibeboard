@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VibeBoard · 把 AI 智能体的状态放到桌面上</title>
+<meta name="description" content="VibeBoard 用一个 480×320 的 ESP32-S3 小屏，实时显示本机各个 AI 智能体的工作状态。无需 hook、无需插件，直接读取会话文件与 Windows 通知中心。">
+<meta property="og:title" content="VibeBoard · AI 状态屏">
+<meta property="og:description" content="AI 在干什么，看一眼桌面就知道。工作 / 等待确认 / 出错 / 完成，全屏橙色提醒。">
+<meta property="og:image" content="assets/device.jpg">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%234f8dff'/%3E%3Crect x='14' y='18' width='36' height='24' rx='3' fill='none' stroke='white' stroke-width='3'/%3E%3Cpath d='M12 48h40' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#0d1014; --bg2:#11151b; --card:#161b23; --card2:#1b212b;
+    --line:rgba(255,255,255,.08); --line2:rgba(255,255,255,.14);
+    --text:#e9eef7; --text2:#b9c3d3; --muted:#8b95a7;
+    --accent:#5b93ff; --accent2:#7aa8ff; --accent-soft:rgba(91,147,255,.14);
+    --ok:#3ecf8e; --warn:#f5a742; --danger:#f26d6d; --done:#59c3d6;
+    --shadow:0 30px 80px rgba(0,0,0,.45);
+    --radius:18px;
+  }
+  html[data-theme="light"]{
+    --bg:#f6f8fb; --bg2:#eef2f8; --card:#ffffff; --card2:#f4f7fc;
+    --line:rgba(16,24,40,.09); --line2:rgba(16,24,40,.16);
+    --text:#111827; --text2:#404b5c; --muted:#6b7585;
+    --accent:#2f6fed; --accent2:#1f5fd6; --accent-soft:rgba(47,111,237,.10);
+    --ok:#0f9d63; --warn:#c47a10; --danger:#d24545; --done:#1b8fa3;
+    --shadow:0 24px 60px rgba(16,24,40,.12);
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+    line-height:1.65; -webkit-font-smoothing:antialiased;
+  }
+  a{color:inherit;text-decoration:none}
+  .wrap{max-width:1140px;margin:0 auto;padding:0 24px}
+  .mono{font-family:"Cascadia Code","JetBrains Mono",Consolas,monospace}
+
+  /* 顶部 */
+  header{
+    position:sticky;top:0;z-index:50;
+    backdrop-filter:blur(16px);background:color-mix(in srgb,var(--bg) 78%,transparent);
+    border-bottom:1px solid var(--line);
+  }
+  .nav{display:flex;align-items:center;gap:26px;height:64px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:650;letter-spacing:.2px}
+  .brand .mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,var(--accent),#7b5cff);
+    display:grid;place-items:center;box-shadow:0 6px 18px rgba(91,147,255,.35)}
+  .nav .links{display:flex;gap:22px;font-size:14px;color:var(--muted)}
+  .nav .links a:hover{color:var(--text)}
+  .nav .right{margin-left:auto;display:flex;align-items:center;gap:10px}
+  .iconbtn{width:34px;height:34px;border-radius:9px;border:1px solid var(--line2);background:transparent;
+    color:var(--text2);display:grid;place-items:center;cursor:pointer}
+  .iconbtn:hover{background:var(--card2);color:var(--text)}
+  .ghost,.solid{
+    display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 16px;border-radius:9px;
+    font-size:14px;font-weight:600;border:1px solid var(--line2);color:var(--text);
+  }
+  .solid{background:var(--accent);border-color:transparent;color:#fff;box-shadow:0 8px 22px rgba(91,147,255,.3)}
+  .solid:hover{background:var(--accent2)}
+  .ghost:hover{background:var(--card2)}
+
+  /* 首屏 */
+  .hero{display:grid;grid-template-columns:1.02fr .98fr;gap:56px;align-items:center;padding:74px 0 40px}
+  .eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted);
+    border:1px solid var(--line);border-radius:999px;padding:5px 12px;background:var(--card)}
+  .eyebrow i{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(62,207,142,.16)}
+  h1{font-size:47px;line-height:1.18;letter-spacing:-.5px;margin:20px 0 16px;font-weight:700}
+  h1 span{background:linear-gradient(100deg,var(--accent),#8d7bff 55%,#39c7c0);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .lede{font-size:16.5px;color:var(--text2);max-width:520px}
+  .cta{display:flex;gap:12px;margin:26px 0 18px;flex-wrap:wrap}
+  .cta .solid,.cta .ghost{height:44px;padding:0 20px;font-size:14.5px}
+  .meta{display:flex;gap:20px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+  .meta b{color:var(--text2);font-weight:600}
+  .meta span{display:inline-flex;align-items:center;gap:6px}
+  .meta svg{opacity:.75}
+
+  .device-card{
+    position:relative;background:
+      radial-gradient(120% 90% at 70% 10%,rgba(91,147,255,.20),transparent 60%),
+      linear-gradient(180deg,var(--card),var(--bg2));
+    border:1px solid var(--line2);border-radius:24px;padding:18px;box-shadow:var(--shadow);
+  }
+  .device-card img{width:100%;display:block;border-radius:12px}
+  .device-card .tag{
+    position:absolute;left:30px;bottom:30px;background:rgba(10,13,18,.72);color:#dfe7f5;
+    border:1px solid rgba(255,255,255,.14);font-size:12px;padding:5px 10px;border-radius:999px;backdrop-filter:blur(8px)
+  }
+  .glow{position:absolute;inset:auto -10% -30% -10%;height:60%;background:radial-gradient(50% 60% at 50% 40%,rgba(91,147,255,.22),transparent 70%);filter:blur(20px);z-index:-1}
+
+  section{padding:72px 0}
+  .sect-head{max-width:640px;margin-bottom:34px}
+  .kicker{font-size:12.5px;letter-spacing:1.6px;text-transform:uppercase;color:var(--accent2);font-weight:700}
+  h2{font-size:30px;letter-spacing:-.3px;margin:10px 0 10px;font-weight:680}
+  .sect-head p{color:var(--text2);margin:0;font-size:15.5px}
+
+  .features{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .f{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:22px}
+  .f:hover{border-color:var(--line2);transform:translateY(-2px);transition:.2s}
+  .f .ico{width:38px;height:38px;border-radius:11px;background:var(--accent-soft);display:grid;place-items:center;color:var(--accent2);margin-bottom:14px}
+  .f h3{font-size:15.5px;margin:0 0 7px;font-weight:650}
+  .f p{margin:0;font-size:13.8px;color:var(--muted)}
+  .f code{font-size:12.6px;background:var(--card2);padding:1px 5px;border-radius:5px;color:var(--text2)}
+
+  /* 通知 */
+  .notif-grid{display:grid;grid-template-columns:1fr .92fr;gap:44px;align-items:center}
+  .screen{
+    background:linear-gradient(180deg,#0c1017,#0a0d12);border:1px solid #262d3a;border-radius:16px;
+    padding:16px;box-shadow:var(--shadow);color:#e8eef8;
+  }
+  .screen .bar{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+  .screen .pill{font-size:11.5px;color:#c7d2e4;border:1px solid #2c3442;background:#161c26;padding:4px 10px;border-radius:6px}
+  .screen .count{margin-left:auto;font-size:11.5px;color:#8b96a8}
+  .screen .row{display:flex;gap:10px;align-items:flex-start;background:#121821;border:1px solid #1e2531;
+    border-radius:7px;padding:9px 11px;margin-bottom:8px}
+  .screen .app{font-size:11px;font-weight:700;color:#9fc0ff;min-width:66px}
+  .screen .txt{font-size:12px;color:#cfd8e6;line-height:1.45}
+  .screen .txt small{display:block;color:#7e8b9e;font-size:11px;margin-top:1px}
+  .screen .foot{display:flex;justify-content:space-between;font-size:10.5px;color:#637086;margin-top:10px}
+  .notif-copy ul{list-style:none;padding:0;margin:18px 0 0}
+  .notif-copy li{position:relative;padding-left:24px;margin-bottom:12px;color:var(--text2);font-size:14.5px}
+  .notif-copy li::before{content:"";position:absolute;left:4px;top:9px;width:7px;height:7px;border-radius:2px;
+    background:var(--accent);box-shadow:0 0 0 4px var(--accent-soft)}
+  .notif-copy b{color:var(--text)}
+
+  /* 架构 */
+  .flow{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;align-items:stretch}
+  .node{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;position:relative}
+  .node .n{font-size:11px;color:var(--muted);letter-spacing:1px}
+  .node h4{margin:6px 0 6px;font-size:14.5px}
+  .node p{margin:0;font-size:12.6px;color:var(--muted)}
+  .node .dot{position:absolute;right:14px;top:14px;width:7px;height:7px;border-radius:50%;background:var(--ok)}
+  .arrow{display:flex;align-items:center;justify-content:center;color:var(--line2)}
+  .flow-wrap{display:grid;grid-template-columns:1fr auto 1fr auto 1fr auto 1fr;align-items:center;gap:8px}
+
+  /* 代码 */
+  .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .step{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:20px;display:flex;flex-direction:column}
+  .step .no{width:26px;height:26px;border-radius:8px;background:var(--accent-soft);color:var(--accent2);
+    display:grid;place-items:center;font-size:12.5px;font-weight:700;margin-bottom:12px}
+  .step h4{margin:0 0 6px;font-size:15px}
+  .step p{margin:0 0 12px;font-size:13.3px;color:var(--muted);flex:none}
+  pre{
+    margin:0;background:#0a0e14;border:1px solid var(--line);border-radius:10px;padding:12px 13px;
+    overflow:auto;font-size:12.3px;line-height:1.7;color:#cfd8e6;
+  }
+  html[data-theme="light"] pre{background:#0f141c;color:#d7e0ee;border-color:#1c2431}
+  pre .c{color:#6f7d92}
+  pre .p{color:#7fd3a4}
+
+  table{width:100%;border-collapse:separate;border-spacing:0;font-size:13.8px;
+    background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+  th,td{text-align:left;padding:11px 16px;border-bottom:1px solid var(--line)}
+  th{font-size:12px;letter-spacing:.4px;color:var(--muted);font-weight:600;background:var(--card2)}
+  tr:last-child td{border-bottom:none}
+  td b{font-weight:600}
+  .sw{display:inline-flex;align-items:center;gap:8px}
+  .sw i{width:8px;height:8px;border-radius:50%;display:inline-block}
+
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px}
+  .panel h4{margin:0 0 10px;font-size:15px}
+  .panel p{margin:0 0 12px;color:var(--muted);font-size:13.6px}
+  .panel img{width:100%;border-radius:10px;border:1px solid var(--line)}
+
+  footer{border-top:1px solid var(--line);padding:34px 0 46px;color:var(--muted);font-size:13px}
+  footer .row{display:flex;gap:18px;flex-wrap:wrap;align-items:center}
+  footer .sp{margin-left:auto}
+
+  @media (max-width:960px){
+    .hero{grid-template-columns:1fr;gap:34px;padding-top:44px}
+    .features,.steps{grid-template-columns:1fr 1fr}
+    .notif-grid,.split{grid-template-columns:1fr}
+    .flow-wrap{grid-template-columns:1fr}
+    .arrow{transform:rotate(90deg);padding:6px 0}
+    .nav .links{display:none}
+    h1{font-size:36px}
+  }
+  @media (max-width:640px){
+    .features,.steps{grid-template-columns:1fr}
+    h2{font-size:25px}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#top">
+      <span class="mark">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+      </span>
+      VibeBoard
+    </a>
+    <nav class="links">
+      <a href="#features">功能</a>
+      <a href="#notify">通知</a>
+      <a href="#how">原理</a>
+      <a href="#start">快速开始</a>
+    </nav>
+    <div class="right">
+      <button class="iconbtn" id="theme" title="切换深浅色" aria-label="切换深浅色">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+      </button>
+      <a class="ghost" href="https://github.com/trueWangSyutung/vibeboard" target="_blank" rel="noreferrer">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.1-1.47-1.1-1.47-.9-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.88 1.52 2.31 1.08 2.87.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.5 9.5 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.69-4.57 4.94.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2Z"/></svg>
+        源码
+      </a>
+      <a class="solid" href="https://github.com/trueWangSyutung/VibeBoard-Release/releases/latest/download/VibeBoard.exe">下载</a>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+  <div class="wrap">
+    <div class="hero">
+      <div>
+        <span class="eyebrow"><i></i>ESP32-S3 · 480×320 · 本地运行</span>
+        <h1>AI 在干什么，<br><span>看一眼桌面</span>就知道。</h1>
+        <p class="lede">
+          VibeBoard 把本机各个 AI 智能体的实时状态，聚合到桌面上的一块小屏。
+          谁在干活、谁在等你确认、谁报错了，不用切窗口，也不用盯着任务栏。
+        </p>
+        <div class="cta">
+          <a class="solid" href="https://github.com/trueWangSyutung/VibeBoard-Release/releases/latest/download/VibeBoard.exe">
+            下载 Windows 版
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </a>
+          <a class="ghost" href="#how">看看怎么做的</a>
+        </div>
+        <div class="meta">
+          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 13 4 4L19 7"/></svg><b>无需 hook</b></span>
+          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 13 4 4L19 7"/></svg><b>无需插件</b></span>
+          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 13 4 4L19 7"/></svg><b>数据只留在本机</b></span>
+        </div>
+      </div>
+      <div class="device-card">
+        <div class="glow"></div>
+        <img src="assets/device.jpg" alt="VibeBoard 实拍：桌面上的小屏显示智能体状态" loading="eager">
+        <span class="tag">实拍 · 480×320 横屏 · v1.2</span>
+      </div>
+    </div>
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <div class="sect-head">
+        <div class="kicker">Why</div>
+        <h2>不打扰，但一眼可见</h2>
+        <p>它不做聊天，不接管你的工作流，只回答一个问题：现在有没有事情需要我？</p>
+      </div>
+      <div class="features">
+        <div class="f">
+          <div class="ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h10M4 18h7"/></svg></div>
+          <h3>直接读会话文件</h3>
+          <p>扫描 Codex、Claude Code、Kimi、Trae 等工具的本地记录，识别进行中、等待确认、完成与报错，不需要在编辑器里装任何东西。</p>
+        </div>
+        <div class="f">
+          <div class="ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v18M5 8v8M19 8v8"/></svg></div>
+          <h3>状态一眼分清</h3>
+          <p>工作、等待、出错、完成用四种颜色区分，左侧卡片列实时排序，右侧固定显示当前焦点任务的详情与计时。</p>
+        </div>
+        <div class="f">
+          <div class="ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01"/><path d="m10.3 3.9-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3.1l-8-14a2 2 0 0 0-3.4 0Z"/></svg></div>
+          <h3>等你时全屏提醒</h3>
+          <p>有任务需要确认，整块屏幕变成橙色告警。轻触屏幕即可静音这一条，处理完自动回到安静状态。</p>
+        </div>
+        <div class="f">
+          <div class="ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg></div>
+          <h3>系统通知同步</h3>
+          <p>直接读取 Windows 通知中心，Codex、Claude、微信、邮件一次不漏。不需要 MSIX、不需要证书、不需要授权弹窗。</p>
+        </div>
+        <div class="f">
+          <div class="ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg></div>
+          <h3>常驻服务 + 托盘</h3>
+          <p>关掉界面窗口，后台服务照常刷新小屏。托盘图标用颜色表示设备连接与未读通知，开机可以自动启动。</p>
+        </div>
+        <div class="f">
+          <div class="ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18M3 12h18"/></svg></div>
+          <h3>单文件、免安装</h3>
+          <p>一个 20 MB 的 <code>VibeBoard.exe</code> 带走 Python 运行时，双击即用；配置放在 <code>%APPDATA%\\VibeBoard</code>，升级不丢。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="notify">
+    <div class="wrap">
+      <div class="sect-head">
+        <div class="kicker">Notifications</div>
+        <h2>Windows 通知，也上小屏</h2>
+        <p>不用装商店应用，也不用手动点「允许通知」——后台服务直接读系统通知数据库。</p>
+      </div>
+      <div class="notif-grid">
+        <div class="notif-copy">
+          <p style="color:var(--text2);margin:0;font-size:15px">
+            系统把通知存在 <span class="mono" style="font-size:13px;color:var(--text2)">wpndatabase.db</span> 里。
+            VibeBoard 每秒把它快照到临时目录，解析 toast XML，得到应用名、标题和正文，
+            再把最近四条推到小屏，同时在本机记录未读数。
+          </p>
+          <ul>
+            <li><b>零授权</b>：普通进程即可读取，绕开 <span class="mono" style="font-size:12.8px">UserNotificationListener</span> 对非商店应用的限制。</li>
+            <li><b>零依赖</b>：不需要 MSIX 包、测试证书或常驻的授权窗口。</li>
+            <li><b>可筛选</b>：按应用改名、去重、屏蔽自己发出的通知，接口里随时能看原文。</li>
+            <li><b>双端一致</b>：小屏显示总数与最近四条，电脑端「查看全部」看到完整列表。</li>
+          </ul>
+        </div>
+        <div class="screen" aria-label="设备通知页面示意">
+          <div class="bar">
+            <span class="pill">通知 14</span>
+            <span class="count">通知中心 · 14 条</span>
+          </div>
+          <div class="row"><span class="app">Codex</span><span class="txt">Diagnose touch controller errors<small>固件已重新烧录，校验通过</small></span></div>
+          <div class="row"><span class="app">Claude</span><span class="txt">等待你的确认<small>是否继续合并这两个分支？</small></span></div>
+          <div class="row"><span class="app">WorkBuddy</span><span class="txt">任务已完成<small>项目文档已生成</small></span></div>
+          <div class="row"><span class="app">微信</span><span class="txt">3 条新消息</span></div>
+          <div class="foot"><span>长按 BOOT 或点状态栏「通知」打开</span><span>20:14</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <div class="sect-head">
+        <div class="kicker">Architecture</div>
+        <h2>四条数据，一条线</h2>
+        <p>电脑端负责理解，设备端只负责显示。中间是一条 USB 串口上的 JSON Lines。</p>
+      </div>
+      <div class="flow-wrap">
+        <div class="node">
+          <div class="n">01 / 采集</div>
+          <h4>会话文件 + 通知</h4>
+          <p>扫描本地会话记录，读取 Windows 通知中心</p>
+          <span class="dot"></span>
+        </div>
+        <div class="arrow"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
+        <div class="node">
+          <div class="n">02 / 聚合</div>
+          <h4>后台服务</h4>
+          <p>状态机 + 事件去重，每秒生成一帧快照</p>
+          <span class="dot" style="background:var(--accent)"></span>
+        </div>
+        <div class="arrow"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
+        <div class="node">
+          <div class="n">03 / 传输</div>
+          <h4>USB CDC</h4>
+          <p>JSON Lines，4 KB 一帧，断线 3 秒提示</p>
+          <span class="dot" style="background:var(--warn)"></span>
+        </div>
+        <div class="arrow"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
+        <div class="node">
+          <div class="n">04 / 显示</div>
+          <h4>ESP32-S3</h4>
+          <p>LVGL 8.4 + GB2312 全字库，200 ms 刷新</p>
+          <span class="dot" style="background:var(--done)"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="start">
+    <div class="wrap">
+      <div class="sect-head">
+        <div class="kicker">Quick start</div>
+        <h2>三步，十分钟</h2>
+        <p>先烧固件，再跑电脑端，最后插上 USB。不需要账号，也不需要联网。</p>
+      </div>
+      <div class="steps">
+        <div class="step">
+          <div class="no">1</div>
+          <h4>烧录固件</h4>
+          <p>ESP-IDF 6.x，USB 连上开发板后执行：</p>
+          <pre><span class="c"># 编译并烧录</span>
+idf.py build
+idf.py -p COM4 flash
+
+<span class="c"># 或整片合并包</span>
+esptool --chip esp32s3 -p COM4 \
+  -b 921600 write-flash 0x0 \
+  build\vibeboard_merged.bin</pre>
+        </div>
+        <div class="step">
+          <div class="no">2</div>
+          <h4>运行电脑端</h4>
+          <p>双击单文件 exe，托盘常驻，自动找设备：</p>
+          <pre><span class="c"># 直接打开面板</span>
+VibeBoard.exe
+
+<span class="c"># 装成开机自启</span>
+VibeBoard.exe --install
+
+<span class="c"># 只跑后台服务</span>
+VibeBoard.exe --service</pre>
+        </div>
+        <div class="step">
+          <div class="no">3</div>
+          <h4>开始工作</h4>
+          <p>在任意 AI 工具里开一个会话，屏幕会自动出现卡片。</p>
+          <pre><span class="c"># 想确认数据来源？</span>
+GET http://127.0.0.1:8788
+        /api/notifications
+
+<span class="c"># 小屏长按 BOOT 查看通知</span>
+<span class="p">状态：working · needs_you · done</span></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <div class="sect-head">
+        <div class="kicker">Compatibility</div>
+        <h2>已经在用的工具，都能接</h2>
+        <p>自动发现常见目录；找不到的，也可以在「智能体」里手动指一个会话目录。</p>
+      </div>
+      <table>
+        <thead><tr><th>工具</th><th>读取位置</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td><b>Codex</b></td><td class="mono" style="font-size:12.8px">~/.codex/sessions</td><td>按 rollout 记录推断状态</td></tr>
+          <tr><td><b>Claude Code</b></td><td class="mono" style="font-size:12.8px">~/.claude/projects</td><td>读取 JSONL 会话</td></tr>
+          <tr><td><b>Kimi / Qwen / Trae / Qoder / Cursor / ZCode</b></td><td class="mono" style="font-size:12.8px">各自的本地记录目录</td><td>内置目录表，可手动覆盖</td></tr>
+          <tr><td><b>WorkBuddy / CodeBuddy</b></td><td class="mono" style="font-size:12.8px">应用数据目录</td><td>会话与任务状态</td></tr>
+          <tr><td><b>自定义</b></td><td class="mono" style="font-size:12.8px">任意目录</td><td>按文件变化与关键词推断</td></tr>
+        </tbody>
+      </table>
+
+      <div class="split" style="margin-top:34px">
+        <div class="panel">
+          <h4>电脑端面板</h4>
+          <p>概览、智能体、设备、设置四个页面；深浅色跟随系统，也能手动切换。</p>
+          <img src="assets/app.jpg" alt="VibeBoard 电脑端界面" loading="lazy">
+        </div>
+        <div class="panel">
+          <h4>状态与颜色</h4>
+          <p>颜色在屏幕、面板与托盘里保持一致，扫一眼就能判断。</p>
+          <table style="font-size:13px">
+            <tbody>
+              <tr><td><span class="sw"><i style="background:var(--ok)"></i>工作中</span></td><td>正在生成或调用工具</td></tr>
+              <tr><td><span class="sw"><i style="background:var(--warn)"></i>等待你</span></td><td>需要确认，全屏橙色告警</td></tr>
+              <tr><td><span class="sw"><i style="background:var(--danger)"></i>出错</span></td><td>任务中断或工具失败</td></tr>
+              <tr><td><span class="sw"><i style="background:var(--done)"></i>完成</span></td><td>刚刚结束，短暂停留</td></tr>
+              <tr><td><span class="sw"><i style="background:var(--muted)"></i>空闲</span></td><td>没有进行中的任务</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap row">
+    <span>© 2026 VibeBoard</span>
+    <span>ESP32-S3 · LVGL 8.4 · Python 3.9</span>
+    <span class="sp"></span>
+    <a href="https://github.com/trueWangSyutung/vibeboard" target="_blank" rel="noreferrer">GitHub</a>
+    <a href="https://github.com/trueWangSyutung/vibeboard/blob/main/README.md" target="_blank" rel="noreferrer">使用说明</a>
+    <a href="https://github.com/trueWangSyutung/vibeboard/blob/main/docs/%E6%8A%80%E6%9C%AF%E6%96%87%E6%A1%A3.md" target="_blank" rel="noreferrer">技术文档</a>
+  </div>
+</footer>
+
+<script>
+  (function () {
+    var root = document.documentElement;
+    var saved = null;
+    try { saved = localStorage.getItem("vb-theme"); } catch (e) {}
+    if (saved === "light" || saved === "dark") root.dataset.theme = saved;
+    else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) root.dataset.theme = "light";
+    document.getElementById("theme").addEventListener("click", function () {
+      var next = root.dataset.theme === "dark" ? "light" : "dark";
+      root.dataset.theme = next;
+      try { localStorage.setItem("vb-theme", next); } catch (e) {}
+    });
+  })();
+</script>
+</body>
+</html>

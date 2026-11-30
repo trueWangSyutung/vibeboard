@@ -1,0 +1,42 @@
+# VibeBoard · Kimi Code Hook 配置
+# 追加到 ~/.kimi-code/config.toml
+# 注意：TOML 用单引号字面量字符串，避免 Windows 反斜杠被转义
+
+[[hooks]]
+event = "SessionStart"
+command = 'C:\Users\syutung\Desktop\s3\vibeboard\pc\vibe-hook.cmd --platform kimi'
+
+[[hooks]]
+event = "UserPromptSubmit"
+command = 'C:\Users\syutung\Desktop\s3\vibeboard\pc\vibe-hook.cmd --platform kimi'
+
+[[hooks]]
+event = "PreToolUse"
+matcher = "*"
+command = 'C:\Users\syutung\Desktop\s3\vibeboard\pc\vibe-hook.cmd --platform kimi'
+
+[[hooks]]
+event = "PostToolUse"
+matcher = "*"
+command = 'C:\Users\syutung\Desktop\s3\vibeboard\pc\vibe-hook.cmd --platform kimi'
+
+[[hooks]]
+event = "PostToolUseFailure"
+matcher = "*"
+command = 'C:\Users\syutung\Desktop\s3\vibeboard\pc\vibe-hook.cmd --platform kimi'
+
+[[hooks]]
+event = "Stop"
+command = 'C:\Users\syutung\Desktop\s3\vibeboard\pc\vibe-hook.cmd --platform kimi'
+
+[[hooks]]
+event = "Notification"
+command = 'C:\Users\syutung\Desktop\s3\vibeboard\pc\vibe-hook.cmd --platform kimi'
+
+[[hooks]]
+event = "PermissionRequest"
+command = 'C:\Users\syutung\Desktop\s3\vibeboard\pc\vibe-hook.cmd --platform kimi'
+
+[[hooks]]
+event = "SessionEnd"
+command = 'C:\Users\syutung\Desktop\s3\vibeboard\pc\vibe-hook.cmd --platform kimi'

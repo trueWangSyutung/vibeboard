@@ -1,0 +1,31 @@
+menu "VibeBoard"
+
+    config VIBE_LINK_UART0
+        bool "数据口使用 UART0（默认使用 USB-Serial-JTAG）"
+        default n
+        help
+            默认通过 ESP32-S3 原生 USB-Serial-JTAG 接收 JSON Lines。
+            若你的板子通过 USB-UART 桥（CH340/CP210x）连 PC，请打开此项，
+            同时注意此时 UART0 日志会与数据混流，建议改用 USB-Serial-JTAG
+            或把 console 关掉。
+
+    config VIBE_TP_RAW_W
+        int "触摸原始坐标宽度"
+        range 100 4096
+        default 320
+        help
+            AXS15231B 上报的原始 X 范围。320x480 面板一般填 320；
+            若触摸只覆盖屏幕一部分或偏移，可改成 390 试试。
+
+    config VIBE_TP_RAW_H
+        int "触摸原始坐标高度"
+        range 100 4096
+        default 480
+        help
+            AXS15231B 上报的原始 Y 范围。320x480 面板一般填 480。
+
+    config VIBE_TP_DEBUG
+        bool "打印触摸调试日志（每次按下/抬手）"
+        default n
+
+endmenu

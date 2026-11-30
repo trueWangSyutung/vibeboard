@@ -1,0 +1,290 @@
+# VibeBoard · AI 状态小屏
+
+把本机所有 AI 编程助手的状态，投到桌面上的一块 3.5 英寸小屏上。
+抬眼就知道：**谁在干活、谁在等你确认、谁挂了、谁刚做完**。
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  Codex / Claude Code / Kimi / 通义灵码 / Trae / Qoder / Cursor │
+│                     本地会话文件（*.jsonl）                    │
+└───────────────────────────┬──────────────────────────────────┘
+                            │ 增量读取，不装插件、不改配置
+┌───────────────────────────▼──────────────────────────────────┐
+│ VibeBoard 后台服务（常驻，托盘图标）                            │
+│   agent_hub  ──►  Store 状态机  ──►  DeviceLink               │
+│        │                                    │ 每秒一帧 JSON Lines
+│        └──► 127.0.0.1:8788 ◄── VibeBoard 面板（可选）          │
+└────────────────────────────────────────────┼─────────────────┘
+                                             │ USB CDC
+                              ┌──────────────▼──────────────┐
+                              │ ESP32-S3 + 480×320 触摸屏    │
+                              └─────────────────────────────┘
+```
+
+- **电脑端**只做三件事：读会话文件、归状态、发快照。
+- **设备端**只认 `status` 字段，不认识任何 AI 工具。
+- **协议**就一句话：UTF-8 单行 JSON + `\n`，每秒一条完整快照。
+
+---
+
+## 功能
+
+**设备端**
+
+- 480×320 横屏，左侧 12 个智能体卡片（状态色条 + 名称 + 项目），右侧固定显示当前焦点详情
+- 顶部状态栏：USB 在线点、RTC 时间、电量（AXP2101）；底部预留额度条
+- **有人等你时全屏橙色告警**，点一下屏幕静音（本地已读，不改电脑端状态）
+- 长按 BOOT（或点状态栏「通知」）打开通知页：通知中心总数 + 最近四条
+- 3 秒收不到快照 → 切到「链路断开」页，并显示触摸自检提示
+- 全 GB2312 中文字库（12/16/24px，bpp4），中文名称/项目名不会变方块
+
+**电脑端**
+
+- 零配置：自动发现本机装了哪些 AI 工具，直接读它们的会话文件，**不需要 hook / 插件**
+- Windows 通知同步：直接读系统通知数据库，不装 MSIX、不签证书、不弹授权
+- 常驻后台服务 + 系统托盘：关掉窗口、甚至不打开面板，小屏照样刷新
+- 可添加任意自定义智能体（选类型 + 指目录）
+- Fluent 风格面板，浅色 / 深色 / 跟随系统，设备图里叠加**实时屏幕镜像**
+- 单文件 exe，自带 Python 运行时，目标机器不用装任何环境
+
+---
+
+## 快速开始
+
+### 方式一：直接用打包好的程序（推荐）
+
+双击 `pc\dist\VibeBoard.exe`：
+
+1. 面板打开，右下角出现托盘图标；
+2. 插上小屏（USB 接 ESP32-S3 原生 USB 口），侧栏灯变绿即连上；
+3. 在任意 AI 工具里开始对话，屏幕上自动出现卡片。
+
+想让它在开机后自己跑起来：`VibeBoard.exe --install`，或在「设置 · 后台服务」打开「开机自动启动」。
+
+### 方式二：从源码运行（开发）
+
+```powershell
+cd pc
+python -m pip install pystray pillow pyserial     # 任意 3.9+ 且带 tkinter 的 Python
+python vibe_launcher.py                           # 打开面板（会同时拉起后台服务）
+python vibe_service.py --service                  # 只要后台服务
+```
+
+`pc\console.cmd` 会自动找一个带 tkinter 的 Python（有 exe 时优先用 exe）。
+
+### 烧固件（已烧过可跳过）
+
+```powershell
+. C:\Espressif\tools\Microsoft.v6.0.3_PowerShell_profile.ps1
+cd vibeboard\firmware
+idf.py build
+idf.py -p COM4 flash
+```
+
+或者整片烧合并包（bootloader + 分区表 + app 合成一个文件，换机器刷机最省事）：
+
+```powershell
+cd vibeboard\firmware
+esptool --chip esp32s3 merge_bin -o build\vibeboard_merged.bin ^
+  --flash_mode qio --flash_freq 80m --flash_size 16MB ^
+  0x0 build\bootloader\bootloader.bin ^
+  0x8000 build\partition_table\partition-table.bin ^
+  0x10000 build\vibeboard.bin
+esptool --chip esp32s3 -p COM4 -b 921600 write-flash 0x0 build\vibeboard_merged.bin
+```
+
+> 改了固件就要重新 merge 一次；merge 包里是生成那一刻的 app。
+
+> 数据走 ESP32-S3 原生 USB-Serial-JTAG；日志走 UART0。两者互不干扰，
+> 但同一个原生 USB 口不能同时被 `idf.py monitor` 和电脑端占用。
+
+---
+
+## 面板导览
+
+| 页面 | 内容 |
+|---|---|
+| **概览** | 运行中 / 等待你 / 本次完成 三个统计，会话列表，最近动态，右侧设备实时镜像 |
+| **智能体** | 已监听的工具清单：运行状态、会话数、最后活跃时间；开关、删除、重新扫描、添加 |
+| **设备** | 放大的屏幕镜像、连接状态、重新检测设备 |
+| **设置** | 外观（浅色/深色/跟随系统）、后台服务（运行状态、开机自启、重启/停止/查看日志）、数据来源、关于 |
+
+**添加智能体**：右上角「添加智能体」→ 选类型（Codex / Claude Code / Kimi / 通义灵码 / Trae / Qoder / Cursor / 自定义）→ 需要时指定会话目录。
+
+## 托盘与后台服务
+
+托盘图标属于后台服务，不属于面板——所以关掉面板后它仍然在。
+
+- **左键**：打开面板（已打开就切到前台）
+- **右键菜单**：状态摘要、重新检测设备、开机自动启动、查看日志、退出 VibeBoard
+- 图标右下角的小圆点：绿=设备已连接，橙=有人在等你，灰=没连设备，红=串口异常
+
+命令行管理服务：
+
+```powershell
+VibeBoard.exe --status      # 看是否在跑
+VibeBoard.exe --install     # 写开机自启 + 启动
+VibeBoard.exe --stop        # 停止
+VibeBoard.exe --uninstall   # 取消开机自启 + 停止
+```
+
+---
+
+## 支持的 AI 工具
+
+| 平台 | 读取位置（默认） | 解析方式 |
+|---|---|---|
+| Codex | `~/.codex/sessions/**/rollout-*.jsonl` | 专用（session_meta / event_msg / response_item） |
+| Claude Code | `~/.claude/projects/**/*.jsonl` | 专用（user / assistant / tool_use / stop_reason） |
+| Kimi Code | `~/.kimi-code/sessions` | 通用 JSONL |
+| 通义灵码 | `~/.qwen/sessions`、`~/.lingma/sessions`、`%LOCALAPPDATA%\Lingma\sessions` | 通用 JSONL |
+| Trae | `~/.trae-cn/sessions`、`~/.trae/sessions` | 通用 JSONL |
+| Qoder | `~/.qoder/sessions` | 通用 JSONL |
+| Cursor | `~/.cursor/sessions` | 通用 JSONL |
+| 自定义 | 任意目录 | 通用 JSONL |
+
+「通用 JSONL」= 尽量从字段里认出：用户提问、助手回复、工具调用、权限请求、报错、结束。
+认不出的字段会被忽略，不会崩。
+
+---
+
+## 状态与颜色
+
+| 状态 | 颜色 | 设备上长什么样 | 触发 |
+|---|---|---|---|
+| `working` | 蓝 | 卡片蓝条 + 「运行中」 | 收到提问、调用工具 |
+| `needs_you` | 橙 | **整屏橙色告警** + 「等你确认」 | 权限请求、Ask 类工具、需要输入的提示 |
+| `error` | 红 | 红条 + 失败原因 | 任务中断、工具失败、API 报错 |
+| `done` | 绿 | 绿条 + 完成时间 | 一轮任务正常结束（8 秒后回落空闲） |
+| `idle` | 灰 | 灰条 + 最后活跃 | 会话开始 / 结束 / 长时间无动作 |
+
+几个故意的取舍：
+
+- `needs_you` 不会被紧随其后的 `Stop` 立刻盖掉（4 秒保护窗口），避免告警闪一下就消失。
+- 用户一有新动作（新提问 / 新工具调用），`needs_you` 自动回落到 `working`。
+- `done` 只亮 8 秒，随后安静；`idle` 超过 6 小时自动回收，卡片不会越堆越多。
+- 设备端最多 12 张卡片，按「等你 > 出错 > 运行中 > 完成 > 空闲」排序。
+
+---
+
+## Windows 通知
+
+电脑端直接读 `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`：
+把库文件连同 `-wal` 快照到临时目录，解析 `Notification` 表里的 toast XML，取出应用名、标题、正文。
+
+- 不用 MSIX、不用测试证书、不用 `UserNotificationListener` 的授权弹窗——普通进程即可读取
+- 每 2.5 秒检查库文件变化，去重后保留最近 60 条；小屏只收最近 4 条
+- 应用名按 AUMID 映射成可读名（`OpenAI.Codex_2p2nqsd0c76g0!App` → `Codex`），自己发的通知会被过滤
+- 接口：`GET /api/notifications?limit=30`、`POST /api/notifications/read`、`POST /api/notifications/clear`
+- 面板「设备 · Windows 通知」里看完整列表，托盘菜单可一键标为已读
+- 读取失败不影响主链路：小屏显示「通知同步未开启」，原因写在服务日志里
+
+> 只读通知库，不改动系统数据；通知内容不会离开本机。
+
+---
+
+## 协议 v1
+
+电脑端每秒推一行，设备端只看最后一帧：
+
+```json
+{"v":1,"ts":1735689600,"agents":[{"id":"codex:my-app:s-001","name":"Codex","project":"my-app","status":"needs_you","meta":"已等待 12s","action":"需要你的授权","model":"gpt-5-codex"}],"quota":{},"notifications":{"count":14,"items":[{"app":"Codex","title":"Diagnose touch controller errors"}]}}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `v` | 协议版本，目前 `1` |
+| `ts` | Unix 秒 |
+| `agents[]` | 最多 12 条，按优先级排好序 |
+| `agents[].status` | `idle` / `working` / `needs_you` / `error` / `done` |
+| `agents[].meta` | 卡片右上角的小字（时长、完成时间） |
+| `quota` | 平台 → 0-100，预留给额度显示 |
+| `notifications` | `{count, items[4]{app,title}}`；没读到就不带这个字段 |
+
+设备端 3 秒收不到合法帧就判链路断开。换 RP2040 / STM32 也一样，电脑端一行不用改。
+
+---
+
+## 目录结构
+
+```
+vibeboard/
+├── README.md
+├── docs/
+│   ├── index.html             GitHub Pages 站点
+│   └── 技术文档.md             内部实现、接口、打包、排错
+├── firmware/                  ESP32-S3 固件（ESP-IDF v6 + LVGL 8.4）
+│   ├── main/
+│   │   ├── main.cpp           启动、LVGL 端口、触摸输入
+│   │   ├── vibe_board.cpp     I2C / 屏 / 触摸 / RTC / 电源
+│   │   ├── vibe_link.cpp      USB-Serial-JTAG 收行 + 3 秒判活
+│   │   ├── vibe_model.cpp     JSON 解析、状态映射
+│   │   └── vibe_ui.cpp        480×320 界面
+│   ├── components/
+│   │   ├── esp_bsp/           板级驱动（AXS15231B / PCF85063 / QMI8658 / AXP2101）
+│   │   ├── esp_lv_port/       LVGL 移植层
+│   │   └── vibe_fonts/        GB2312 字库
+│   └── partitions.csv         nvs / phy / factory(6M)
+└── pc/                        电脑端（Python）
+    ├── vibe_launcher.py       统一入口：无参=面板，--service=后台服务
+    ├── vibe_service.py        常驻服务 + 本地 HTTP 接口 + 托盘 + 开机自启
+    ├── service_client.py      面板用的服务客户端（接口与 Store/Hub 对齐）
+    ├── agent_hub.py           会话文件发现与解析
+    ├── notify_center.py       Windows 通知读取（直读 wpndatabase.db）
+    ├── vibe_core.py           状态机 + 串口链路 + 协议组帧
+    ├── vibe_gui.py            Fluent 面板（tkinter 自绘）
+    ├── tray.py                系统托盘
+    ├── ui_kit.py              控件库（卡片 / 开关 / 徽标 / 滚动区）
+    ├── paths.py               资源目录与数据目录
+    ├── build.cmd              打包单文件 exe
+    ├── assets/                设备图、图标
+    └── hooks/, vibe-aggregator.py, vibe_hook.py   ← 旧 hook 方案（可选，已不推荐）
+```
+
+## 文件都在哪
+
+| 内容 | 位置 |
+|---|---|
+| 程序 | `pc\dist\VibeBoard.exe`（单文件，约 20 MB） |
+| 已监听的智能体 | `%APPDATA%\VibeBoard\agents.json` |
+| 界面偏好（主题/窗口位置） | `%APPDATA%\VibeBoard\app.json` |
+| 通知已读位置 | `%APPDATA%\VibeBoard\notifications.json` |
+| 服务端口与 PID | `%APPDATA%\VibeBoard\service.json` |
+| 服务日志（2 MB 轮转 ×3） | `%APPDATA%\VibeBoard\logs\service.log` |
+| 开机自启 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\VibeBoard` |
+
+## 重新打包
+
+```bat
+cd pc
+build.cmd
+```
+
+PyInstaller 参数见 `build.cmd`：`--onefile --windowed`，带 `assets`、图标、`pystray._win32`、`serial.tools.list_ports`。
+产物 `dist\VibeBoard.exe`，自带解释器与 tkinter / Pillow / pyserial / pystray。
+
+---
+
+## 常见问题
+
+| 现象 | 处理 |
+|---|---|
+| 屏幕一直「链路断开」 | 后台服务没跑（托盘图标在不在？），或 USB 线只供电不传数据 |
+| 面板显示「后台服务未运行」 | 设置页点「重启服务」；仍不行看 `%APPDATA%\VibeBoard\logs\service.log` |
+| 连上但屏幕不动 | 同一个 USB 口被串口助手 / `idf.py monitor` 占用，先关掉 |
+| 某个工具没有卡片 | 智能体页看目录是否存在；「重新扫描」；或用「自定义」指到它写会话文件的目录 |
+| 状态不准（一直是运行中） | 该工具的会话文件字段比较特殊，看原始 JSON 后调 `agent_hub.py` 的解析器 |
+| 托盘图标找不到 | Windows 把它收进「^」里了，拖到任务栏即可固定 |
+| 关掉面板后小屏停了 | 说明服务也被停了：托盘点「退出 VibeBoard」会一起停；正常关窗口不会 |
+
+## 已知问题
+
+- **触摸**：AXS15231B 在部分板子上 I2C 有应答但读回数据无效（`ESP_ERR_INVALID_RESPONSE`），
+  已内置「触摸自检」页（断开链路时整屏可点，按下会显示坐标）用于判断是排线/复位还是映射问题。
+  触摸不通不影响状态显示与自动告警。
+- **额度 `quota`**：协议已预留，界面暂未展示。
+- 面板镜像按 1 秒刷新，设备实际刷新约 200 ms 一次，拖窗口时会有轻微延迟。
+
+## 许可
+
+个人项目，未附许可证；转载代码请注明来源。

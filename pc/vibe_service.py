@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""VibeBoard 后台服务。
+
+常驻进程：盯着本机的 AI 会话文件 → 聚合成状态 → 每秒推给桌面小屏。
+图形界面只是它的一个客户端，关掉界面小屏照样刷新；开机可自动启动。
+
+对外只有 127.0.0.1 上的本地接口：
+    GET  /api/health     存活探测
+    GET  /api/state      状态 + 注册表 + 链路信息
+    GET  /api/notifications  最近通知（?limit=30）
+    GET  /api/logs       最近日志（排查用）
+    POST /api/agents           {"platform","name","path"}   添加
+    POST /api/agents/update    {"id","enabled"}            开关
+    POST /api/agents/remove    {"id"}                      删除
+    POST /api/discover        自动发现新智能体
+    POST /api/notifications/read    全部标为已读
+    POST /api/notifications/clear   清空本地通知缓存
+    POST /api/reset           清空当前会话
+    POST /api/reconnect       重新检测设备
+    POST /api/autostart       {"on":true|false}            开机自启
+    POST /api/shutdown        退出服务
+"""
+
+import argparse
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
+
+import paths
+import agent_hub
+import notify_center
+import vibe_core
+
+SERVICE_VERSION = "1.2"
+DEFAULT_PORT = 8788
+PORT_SPAN = 12
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "VibeBoard"
+
+log = logging.getLogger("vibe")
+
+
+# ---------------------------------------------------------------- 基础设施
+
+def setup_logging(name="service"):
+    d = paths.log_dir()
+    handler = RotatingFileHandler(str(d / f"{name}.log"), maxBytes=2 * 1024 * 1024,
+                                  backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-5s  %(message)s",
+                                           "%Y-%m-%d %H:%M:%S"))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    root.addHandler(handler)
+
+    if sys.stdout is None or sys.stderr is None:      # --windowed 打包后没有标准输出
+        try:
+            devnull = open(os.devnull, "w")
+            sys.stdout = sys.stdout or devnull
+            sys.stderr = sys.stderr or devnull
+        except OSError:
+            pass
+    return d
+
+
+def service_file():
+    return paths.data_dir() / "service.json"
+
+
+def read_service_file():
+    try:
+        return json.loads(service_file().read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def write_service_file(port):
+    try:
+        service_file().write_text(json.dumps({
+            "port": port, "pid": os.getpid(), "since": time.time(),
+            "version": SERVICE_VERSION, "exe": sys.executable,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_service_file():
+    try:
+        service_file().unlink()
+    except OSError:
+        pass
+
+
+_MUTEX = None
+
+
+def acquire_single_instance():
+    """同名互斥体：重复启动时直接退出，避免抢串口。"""
+    global _MUTEX
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        _MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\VibeBoard.Service")
+        if not _MUTEX:
+            return True
+        return ctypes.windll.kernel32.GetLastError() != 183   # ERROR_ALREADY_EXISTS
+    except Exception:
+        return True
+
+
+# ---------------------------------------------------------------- 自启动
+
+def service_command():
+    """启动服务要用的命令行（列表）。"""
+    if paths.is_frozen():
+        return [sys.executable, "--service"]
+    exe = sys.executable
+    if sys.platform == "win32":
+        cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(cand):
+            exe = cand
+    entry = paths.app_dir() / "vibe_launcher.py"
+    if entry.exists():
+        return [exe, str(entry), "--service"]
+    return [exe, str(paths.app_dir() / "vibe_service.py")]
+
+
+def _quote(cmd):
+    return " ".join(f'"{c}"' if " " in c else c for c in cmd)
+
+
+def autostart_enabled():
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            val, _ = winreg.QueryValueEx(k, AUTOSTART_NAME)
+            return bool(val)
+    except OSError:
+        return False
+
+
+def set_autostart(on):
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ,
+                                  _quote(service_command()))
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
+        log.info("开机自启 -> %s", "开" if on else "关")
+        return True
+    except OSError as e:
+        log.warning("设置开机自启失败：%s", e)
+        return False
+
+
+def spawn():
+    """从界面里拉起服务（脱离、无窗口）。"""
+    return _spawn(service_command())
+
+
+def gui_command():
+    """打开面板要用的命令行。"""
+    if paths.is_frozen():
+        return [sys.executable]
+    exe = sys.executable
+    if sys.platform == "win32":
+        cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(cand):
+            exe = cand
+    entry = paths.app_dir() / "vibe_launcher.py"
+    if entry.exists():
+        return [exe, str(entry)]
+    return [exe, str(paths.app_dir() / "vibe_gui.py")]
+
+
+def _spawn(cmd):
+    import subprocess
+    flags = 0
+    kwargs = {}
+    if paths.is_frozen():
+        # 托盘服务和面板的生命周期独立，各自解包单文件应用。
+        kwargs["env"] = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+    if sys.platform == "win32":
+        flags = 0x00000008 | 0x00000200 | 0x08000000   # DETACHED | NEW_GROUP | NO_WINDOW
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        kwargs["startupinfo"] = si
+    return subprocess.Popen(
+        cmd, cwd=str(paths.app_dir()), creationflags=flags,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True, **kwargs)
+
+
+PANEL_TITLE = f"{paths.APP_NAME} · AI 状态屏"
+
+
+def _win():
+    import ctypes
+    u = ctypes.windll.user32
+    u.FindWindowW.restype = ctypes.c_void_p
+    u.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+    u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    return u
+
+
+def focus_panel():
+    """面板已开着就切到前台，否则新开一个。"""
+    if sys.platform == "win32":
+        try:
+            u = _win()
+            h = u.FindWindowW(None, PANEL_TITLE)
+            if h:
+                u.ShowWindow(h, 9)          # SW_RESTORE
+                u.SetForegroundWindow(h)
+                return True
+        except Exception:
+            log.debug("查找面板窗口失败", exc_info=True)
+    _spawn(gui_command())
+    return False
+
+
+# ---------------------------------------------------------------- 服务主体
+
+class Service:
+
+    def __init__(self):
+        self.started = time.time()
+        self.store = vibe_core.Store()
+        self.hub = agent_hub.Hub(self.store, cfg_path=paths.data_dir() / "agents.json")
+        self.hub.load()
+        self.link = vibe_core.DeviceLink(self.store, interval=1.0)
+        self.notify = notify_center.default()
+        self.port = None
+        self.server = None
+        self.tray = None
+        self._registry = []
+        self._stop = threading.Event()
+        self._autostart_cache = (0.0, False)
+
+    # -- 生命周期 ------------------------------------------------------
+    def start(self):
+        self.hub.start()
+        self.link.start()
+        try:
+            self.notify.on_new = self._on_notification
+            self.notify.start()
+        except Exception as e:
+            log.warning("通知读取未启动：%s", e)
+        try:
+            self._registry = self._build_registry()
+        except Exception:
+            pass
+        threading.Thread(target=self._registry_loop, name="registry", daemon=True).start()
+        log.info("服务已启动 pid=%s 数据目录=%s", os.getpid(), paths.data_dir())
+
+    def stop(self):
+        self._stop.set()
+        try:
+            self.hub.stop()
+        except Exception:
+            pass
+        try:
+            self.link.stop()
+            self.link.link.close()
+        except Exception:
+            pass
+        try:
+            self.notify.stop()
+        except Exception:
+            pass
+        log.info("服务已退出")
+
+    # -- 注册表缓存 ----------------------------------------------------
+    def _build_registry(self):
+        out = []
+        running = set()
+        try:
+            running = self.hub.presence()
+        except Exception:
+            pass
+        for a in self.hub.agents:
+            try:
+                n, last = self.hub.file_stats(a)
+            except Exception:
+                n, last = 0, 0.0
+            out.append({
+                "id": a.id, "platform": a.platform, "name": a.name, "path": a.path,
+                "enabled": bool(a.enabled), "custom": bool(a.custom),
+                "n_sessions": n, "last": last,
+                "exists": os.path.exists(a.path),
+                "running": a.platform in running,
+            })
+        return out
+
+    def _registry_loop(self):
+        while not self._stop.is_set():
+            try:
+                self._registry = self._build_registry()
+            except Exception as e:
+                log.debug("注册表刷新失败：%s", e)
+            self._stop.wait(3.0)
+
+    def autostart(self):
+        now = time.time()
+        at, val = self._autostart_cache
+        if now - at > 5:
+            val = autostart_enabled()
+            self._autostart_cache = (now, val)
+        return val
+
+    # -- 对外状态 ------------------------------------------------------
+    def state(self):
+        agents, quota = self.store.snapshot()
+        try:
+            counts = self.store.counts()
+        except Exception:
+            counts = {}
+        return {
+            "ok": True, "v": SERVICE_VERSION, "now": time.time(),
+            "agents": agents, "quota": quota, "counts": counts,
+            "completed": self.store.completed, "events": self.store.events,
+            "history": list(self.store.history)[:20],
+            "link": {
+                "state": self.link.state, "error": self.link.error,
+                "frames": self.link.frames,
+                "port": getattr(self.link.link, "port", None),
+            },
+            "notifications": self.notify.state(limit=12),
+            "registry": self._registry,
+            "service": {
+                "pid": os.getpid(), "since": self.started,
+                "uptime": time.time() - self.started, "version": SERVICE_VERSION,
+                "autostart": self.autostart(), "data_dir": str(paths.data_dir()),
+            },
+        }
+
+    # -- 操作 ----------------------------------------------------------
+    def add_agent(self, platform, name, path, enabled=True):
+        a = self.hub.add(platform, name, path, enabled)
+        self._registry = self._build_registry()
+        return a.to_dict()
+
+    def update_agent(self, aid, **kw):
+        a = self.hub.update(aid, **kw)
+        self._registry = self._build_registry()
+        return a.to_dict() if a else None
+
+    def remove_agent(self, aid):
+        self.hub.remove(aid)
+        self.store.drop(aid)
+        self._registry = self._build_registry()
+
+    def discover(self):
+        found = self.hub.discover(add_missing=True)
+        self._registry = self._build_registry()
+        return [{"platform": p, "name": n, "path": str(d)} for p, n, d in found]
+
+    def reconnect(self):
+        try:
+            self.link.link.close()
+        except Exception:
+            pass
+        self.link.link.port = None
+        self.link.state = "off"
+        self.link._last_retry = 0.0
+        return True
+
+    def reset(self):
+        self.store.reset()
+
+    def _on_notification(self, item):
+        log.info("新通知 %s · %s", item.get("app"), item.get("title"))
+
+    def notifications(self, limit=30):
+        return self.notify.state(limit=limit)
+
+    def read_notifications(self):
+        self.notify.mark_read()
+        return True
+
+    def clear_notifications(self):
+        self.notify.clear()
+        return True
+
+    # -- 托盘 / 面板 ----------------------------------------------------
+    def open_panel(self):
+        return focus_panel()
+
+    def open_log(self):
+        p = paths.log_dir() / "service.log"
+        try:
+            os.startfile(str(p))
+        except Exception:
+            log.warning("打开日志失败：%s", p)
+
+    def request_stop(self):
+        srv = self.server
+        if srv is not None:
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    def invalidate_autostart(self):
+        self._autostart_cache = (0.0, False)
+
+
+# ---------------------------------------------------------------- HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "VibeBoard/" + SERVICE_VERSION
+    protocol_version = "HTTP/1.1"
+
+    # 静音默认的 stderr 访问日志
+    def log_message(self, fmt, *args):
+        log.debug("%s %s", self.address_string(), fmt % args)
+
+    def _send(self, obj, code=200):
+        try:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError):
+            body = b'{"ok":false,"error":"encode"}'
+            code = 500
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0:
+                return {}
+            raw = self.rfile.read(min(n, 65536))
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @property
+    def svc(self):
+        return self.server.svc
+
+    def do_GET(self):
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if path == "/api/health":
+            return self._send({"ok": True, "v": SERVICE_VERSION,
+                               "pid": os.getpid(), "port": self.svc.port})
+        if path == "/api/state":
+            return self._send(self.svc.state())
+        if path == "/api/notifications":
+            try:
+                n = int((self.path.split("limit=")[1].split("&")[0])
+                        if "limit=" in self.path else 30)
+            except Exception:
+                n = 30
+            return self._send(dict(self.svc.notifications(n), ok=True))
+        if path == "/api/logs":
+            try:
+                n = int((self.path.split("lines=")[1].split("&")[0])
+                        if "lines=" in self.path else 120)
+            except Exception:
+                n = 120
+            return self._send({"ok": True, "text": tail_log(n)})
+        return self._send({"ok": False, "error": "not_found"}, 404)
+
+    def do_POST(self):
+        path = self.path.split("?")[0].rstrip("/")
+        d = self._body()
+        try:
+            if path == "/api/agents":
+                p = str(d.get("platform") or "custom")
+                name = str(d.get("name") or "Agent")
+                pathv = str(d.get("path") or "")
+                if not pathv:
+                    return self._send({"ok": False, "error": "缺少目录"}, 400)
+                a = self.svc.add_agent(p, name, pathv, bool(d.get("enabled", True)))
+                return self._send({"ok": True, "agent": a})
+
+            if path == "/api/agents/update":
+                aid = str(d.get("id") or "")
+                kw = {}
+                if "enabled" in d:
+                    kw["enabled"] = bool(d["enabled"])
+                if "name" in d:
+                    kw["name"] = str(d["name"])
+                if "path" in d:
+                    kw["path"] = str(d["path"])
+                a = self.svc.update_agent(aid, **kw)
+                return self._send({"ok": bool(a), "agent": a})
+
+            if path == "/api/agents/remove":
+                self.svc.remove_agent(str(d.get("id") or ""))
+                return self._send({"ok": True})
+
+            if path == "/api/discover":
+                return self._send({"ok": True, "found": self.svc.discover()})
+
+            if path == "/api/reset":
+                self.svc.reset()
+                return self._send({"ok": True})
+
+            if path == "/api/notifications/read":
+                self.svc.read_notifications()
+                return self._send({"ok": True, "unread": 0})
+
+            if path == "/api/notifications/clear":
+                self.svc.clear_notifications()
+                return self._send({"ok": True, "count": 0})
+
+            if path == "/api/reconnect":
+                self.svc.reconnect()
+                return self._send({"ok": True})
+
+            if path == "/api/autostart":
+                on = bool(d.get("on"))
+                return self._send({"ok": set_autostart(on), "on": on})
+
+            if path == "/api/shutdown":
+                self._send({"ok": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return None
+
+        except Exception as e:
+            log.exception("接口出错 %s", path)
+            return self._send({"ok": False, "error": str(e)}, 500)
+
+        return self._send({"ok": False, "error": "not_found"}, 404)
+
+
+def tail_log(lines=120):
+    p = paths.log_dir() / "service.log"
+    try:
+        data = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(data[-max(1, min(lines, 2000)):])
+
+
+def bind_server(svc, port=None):
+    ports = [port] if port else list(range(DEFAULT_PORT, DEFAULT_PORT + PORT_SPAN))
+    last = None
+    for p in ports:
+        try:
+            httpd = ThreadingHTTPServer(("127.0.0.1", p), Handler)
+            httpd.daemon_threads = True
+            httpd.allow_reuse_address = True
+            httpd.svc = svc
+            return httpd, p
+        except OSError as e:
+            last = e
+            continue
+    raise OSError(f"本地端口都被占用：{last}")
+
+
+# ---------------------------------------------------------------- 命令行
+
+def _say(text):
+    try:
+        if sys.stdout and sys.stdout.isatty():
+            print(text)
+            return
+    except Exception:
+        pass
+    try:
+        print(text)
+    except Exception:
+        pass
+    if paths.is_frozen() and sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, text, "VibeBoard", 0x40)
+        except Exception:
+            pass
+
+
+def run(port=None):
+    if not acquire_single_instance():
+        log.info("服务已在运行，本次启动忽略")
+        return 0
+
+    data = setup_logging()
+    paths.migrate("agents.json", "app.json")
+    log.info("=" * 60)
+    log.info("VibeBoard 服务启动  v%s  %s", SERVICE_VERSION, data)
+
+    svc = Service()
+    svc.start()
+    try:
+        httpd, p = bind_server(svc, port)
+    except OSError as e:
+        log.error("启动失败：%s", e)
+        return 1
+    svc.server, svc.port = httpd, p
+    write_service_file(p)
+    log.info("本地接口 http://127.0.0.1:%d/api/state", p)
+
+    try:
+        import tray as tray_mod
+        svc.tray = tray_mod.Tray(svc)
+        svc.tray.start()
+    except Exception:
+        log.exception("托盘不可用，仅后台运行")
+
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if svc.tray is not None:
+            svc.tray.stop()
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
+        svc.stop()
+        clear_service_file()
+    return 0
+
+
+def health(port=None, timeout=1.0):
+    """探测服务是否活着，返回 (ok, info)。"""
+    import urllib.request
+    ports = []
+    info = read_service_file()
+    if port:
+        ports.append(port)
+    elif info.get("port"):
+        ports.append(int(info["port"]))
+    ports += [p for p in range(DEFAULT_PORT, DEFAULT_PORT + PORT_SPAN) if p not in ports]
+    for p in ports:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{p}/api/health",
+                                        timeout=timeout) as r:
+                return True, json.loads(r.read().decode("utf-8"))
+        except Exception:
+            continue
+    return False, {}
+
+
+def stop_service():
+    import urllib.request
+    ok, info = health()
+    if not ok:
+        _say("后台服务没有在运行。")
+        return 1
+    port = info.get("port") or read_service_file().get("port")
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/shutdown",
+                                     data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=2).read()
+        _say("后台服务已停止。")
+        return 0
+    except Exception as e:
+        _say(f"停止失败：{e}")
+        return 1
+
+
+def install():
+    ok = set_autostart(True)
+    if not ok:
+        _say("当前系统不支持开机自启。")
+        return 1
+    alive, _ = health()
+    if not alive:
+        spawn()
+        for _i in range(20):
+            time.sleep(0.3)
+            if health()[0]:
+                break
+    _say("已设置为开机自动启动" + ("，服务正在后台运行。" if health()[0] else "。"))
+    return 0
+
+
+def uninstall():
+    set_autostart(False)
+    stop_service()
+    _say("已取消开机自动启动。")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="VibeBoard")
+    ap.add_argument("--service", action="store_true", help="以服务方式运行（无界面）")
+    ap.add_argument("--install", action="store_true", help="设为开机自启并启动")
+    ap.add_argument("--uninstall", action="store_true", help="取消开机自启并停止")
+    ap.add_argument("--stop", action="store_true", help="停止后台服务")
+    ap.add_argument("--status", action="store_true", help="查看后台服务状态")
+    ap.add_argument("--port", type=int, default=None)
+    a = ap.parse_args(argv)
+
+    if a.install:
+        return install()
+    if a.uninstall:
+        return uninstall()
+    if a.stop:
+        return stop_service()
+    if a.status:
+        ok, info = health(a.port)
+        if ok:
+            _say(f"后台服务运行中，端口 {info.get('port')}，PID {info.get('pid')}。")
+            return 0
+        _say("后台服务未运行。")
+        return 1
+
+    return run(a.port)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

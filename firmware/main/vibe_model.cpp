@@ -1,0 +1,161 @@
+#include "vibe_model.h"
+
+#include <string.h>
+#include <strings.h>
+#include "cJSON.h"
+
+static std::string json_str(const cJSON *obj, const char *key)
+{
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsString(it) && it->valuestring) {
+        return std::string(it->valuestring);
+    }
+    if (cJSON_IsNumber(it)) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d", it->valueint);
+        return std::string(buf);
+    }
+    return std::string();
+}
+
+bool vibe_parse_snapshot(const char *json, size_t len, VibeSnapshot *out)
+{
+    if (!json || !out) return false;
+
+    cJSON *root = cJSON_ParseWithLength(json, len);
+    if (!root) return false;
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    VibeSnapshot snap;
+
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "v");
+    if (cJSON_IsNumber(v)) snap.version = v->valueint;
+
+    const cJSON *ts = cJSON_GetObjectItemCaseSensitive(root, "ts");
+    if (cJSON_IsNumber(ts)) snap.ts = (int64_t)ts->valuedouble;
+
+    const cJSON *agents = cJSON_GetObjectItemCaseSensitive(root, "agents");
+    if (!cJSON_IsArray(agents)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    const cJSON *usage = cJSON_GetObjectItemCaseSensitive(root, "usage");
+    if (cJSON_IsObject(usage)) {
+        snap.usage_date = json_str(usage, "date");
+        const cJSON *tokens = cJSON_GetObjectItemCaseSensitive(usage, "tokens");
+        const cJSON *calls = cJSON_GetObjectItemCaseSensitive(usage, "calls");
+        if (cJSON_IsNumber(tokens) && tokens->valuedouble >= 0 && tokens->valuedouble <= 9007199254740991.0) {
+            snap.tokens = (uint64_t)tokens->valuedouble;
+        }
+        if (cJSON_IsNumber(calls) && calls->valuedouble >= 0 && calls->valuedouble <= 9007199254740991.0) {
+            snap.calls = (uint64_t)calls->valuedouble;
+        }
+    }
+    const cJSON *notifications = cJSON_GetObjectItemCaseSensitive(root, "notifications");
+    const cJSON *count = cJSON_GetObjectItemCaseSensitive(notifications, "count");
+    if (cJSON_IsNumber(count) && count->valueint >= 0) {
+        snap.notification_count = count->valueint;
+        const cJSON *items = cJSON_GetObjectItemCaseSensitive(notifications, "items");
+        if (cJSON_IsArray(items)) {
+            const cJSON *item;
+            cJSON_ArrayForEach(item, items) {
+                if (snap.notifications.size() >= 4) break;
+                std::string app = json_str(item, "app");
+                if (!app.empty()) snap.notifications.emplace_back(std::move(app), json_str(item, "title"));
+            }
+        }
+    }
+    if (cJSON_IsArray(agents)) {
+        const cJSON *item = nullptr;
+        cJSON_ArrayForEach(item, agents) {
+            if ((int)snap.agents.size() >= VIBE_MAX_AGENTS) break;
+            if (!cJSON_IsObject(item)) continue;
+
+            VibeAgent a;
+            a.id      = json_str(item, "id");
+            a.name    = json_str(item, "name");
+            a.project = json_str(item, "project");
+            a.meta    = json_str(item, "meta");
+            a.action  = json_str(item, "action");
+            a.model   = json_str(item, "model");
+            a.status  = vibe_status_from_str(json_str(item, "status").c_str());
+            if (a.name.empty()) a.name = "Agent";
+            if (a.project.empty()) a.project = "-";
+            snap.agents.push_back(std::move(a));
+        }
+    }
+
+    const cJSON *quota = cJSON_GetObjectItemCaseSensitive(root, "quota");
+    if (cJSON_IsObject(quota)) {
+        const cJSON *q = nullptr;
+        cJSON_ArrayForEach(q, quota) {
+            if (cJSON_IsNumber(q) && q->string) {
+                int pct = q->valueint;
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                snap.quota[q->string] = pct;
+            }
+        }
+    }
+
+    cJSON_Delete(root);
+    *out = std::move(snap);
+    return true;
+}
+
+VibeStatus vibe_status_from_str(const char *s)
+{
+    if (!s) return VibeStatus::Idle;
+    if (strcasecmp(s, "working") == 0)   return VibeStatus::Working;
+    if (strcasecmp(s, "needs_you") == 0) return VibeStatus::NeedsYou;
+    if (strcasecmp(s, "error") == 0)     return VibeStatus::Error;
+    if (strcasecmp(s, "done") == 0)      return VibeStatus::Done;
+    return VibeStatus::Idle;
+}
+
+const char *vibe_status_id(VibeStatus s)
+{
+    switch (s) {
+    case VibeStatus::Working:  return "working";
+    case VibeStatus::NeedsYou: return "needs_you";
+    case VibeStatus::Error:    return "error";
+    case VibeStatus::Done:     return "done";
+    default:                   return "idle";
+    }
+}
+
+const char *vibe_status_label(VibeStatus s)
+{
+    switch (s) {
+    case VibeStatus::Working:  return "WORKING";
+    case VibeStatus::NeedsYou: return "NEEDS YOU";
+    case VibeStatus::Error:    return "ERROR";
+    case VibeStatus::Done:     return "DONE";
+    default:                   return "IDLE";
+    }
+}
+
+const char *vibe_status_cn(VibeStatus s)
+{
+    switch (s) {
+    case VibeStatus::Working:  return "工作中";
+    case VibeStatus::NeedsYou: return "等待确认";
+    case VibeStatus::Error:    return "出错";
+    case VibeStatus::Done:     return "已完成";
+    default:                   return "空闲";
+    }
+}
+
+uint32_t vibe_status_color(VibeStatus s)
+{
+    switch (s) {
+    case VibeStatus::Working:  return 0x3FB950; // 绿
+    case VibeStatus::NeedsYou: return 0xF0883E; // 橙
+    case VibeStatus::Error:    return 0xF85149; // 红
+    case VibeStatus::Done:     return 0xA371F7; // 紫
+    default:                   return 0x8B949E; // 灰
+    }
+}

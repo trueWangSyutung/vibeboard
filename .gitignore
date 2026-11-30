@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 打包与编译产物
+pc/build/
+pc/build_new/
+pc/dist/
+pc/dist_new/
+pc/*.spec
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/sdkconfig.ci
+
+# 本机数据与临时文件
+pc/agents.json
+pc/app.json
+pc/_*
+pc/*.log
+*.bmp
+*.log
+Thumbs.db
+.DS_Store
