@@ -140,7 +140,7 @@ VibeBoard.exe --uninstall   # 取消开机自启 + 停止
 | Claude Code | `~/.claude/projects/**/*.jsonl` | 专用（user / assistant / tool_use / stop_reason） |
 | Kimi Code | `~/.kimi-code/sessions` | 通用 JSONL |
 | 通义灵码 | `~/.qwen/sessions`、`~/.lingma/sessions`、`%LOCALAPPDATA%\Lingma\sessions` | 通用 JSONL |
-| Trae | `~/.trae-cn/sessions`、`~/.trae/sessions` | 通用 JSONL |
+| Trae | `~/.trae-cn/hub_event_cache/TraeCode/**/*.jsonl`（旧版 `~/.trae-cn/sessions`、`~/.trae/sessions`） | 专用（metadata / plan_item） |
 | Qoder | `~/.qoder/sessions` | 通用 JSONL |
 | Cursor | `~/.cursor/sessions` | 通用 JSONL |
 | 自定义 | 任意目录 | 通用 JSONL |

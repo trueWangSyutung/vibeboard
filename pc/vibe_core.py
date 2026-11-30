@@ -306,6 +306,11 @@ class Store:
             quota = dict(self.quota)
         return out, quota
 
+    def status_of(self, key):
+        with self.lock:
+            a = self.agents.get(key)
+            return a["status"] if a else ""
+
     def counts(self):
         with self.lock:
             agents = list(self.agents.values())

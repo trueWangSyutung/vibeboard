@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 
 import paths
-from vibe_core import ASK_TOOLS
+from vibe_core import ASK_TOOLS, NEEDS_YOU
 
 HOME = Path(os.path.expanduser("~"))
 APPDATA = Path(os.environ.get("APPDATA", HOME / "AppData/Roaming"))
@@ -58,8 +58,8 @@ CATALOG = {
     "trae": {
         "label": "Trae",
         "kind": "会话日志",
-        "dirs": [HOME / ".trae-cn" / "sessions", HOME / ".trae" / "sessions",
-                 HOME / ".trae-cn" / "worktrees", APPDATA / "Trae CN" / "logs"],
+        "dirs": [HOME / ".trae-cn" / "hub_event_cache" / "TraeCode",
+                 HOME / ".trae-cn" / "sessions", HOME / ".trae" / "sessions"],
         "procs": ["trae cn", "trae-cn", "trae"],
     },
     "deepseek_harness": {
@@ -332,8 +332,98 @@ def parse_zcode(obj, path, agent_name):
     return []
 
 
+def _trae_data(obj):
+    """Trae 的 data 字段是「JSON 字符串里的 JSON」。"""
+    data = obj.get("data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _trae_ms(value):
+    try:
+        return float(value) / 1000.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _clean_win_path(value):
+    text = str(value or "")
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    return text
+
+
+TRAE_FRESH = 15 * 60          # 只认 15 分钟内的事件，避免启动时重放历史
+TRAE_IDLE = 150               # 文件安静这么久，就认为这一轮结束
+
+
+def parse_trae(obj, path, agent_name):
+    """Trae CN / Trae Code 的 hub_event_cache/*.jsonl。
+
+    每行 {task_id, seq, type, data}；type 里真正有用的是
+    metadata（用户提问）和 plan_item（工具调用开始/结束）。
+    """
+    kind = obj.get("type")
+    d = _trae_data(obj)
+    if not d:
+        return []
+    base = {"_name": agent_name,
+            "session_id": d.get("session_id") or obj.get("task_id") or path.stem}
+
+    ctx = d.get("user_message_context")
+    ctx = ctx if isinstance(ctx, dict) else {}
+    info = ctx.get("model_info") if isinstance(ctx.get("model_info"), dict) else {}
+    if info.get("display_model_name") or info.get("model_name"):
+        base["model"] = info.get("display_model_name") or info.get("model_name")
+    for item in ctx.get("parsed_query") or []:
+        if isinstance(item, dict) and item.get("folderPath"):
+            base["cwd"] = _clean_win_path(item["folderPath"])
+            break
+
+    if kind == "metadata":
+        if ctx and d.get("message_type") == "task":
+            return [dict(base, hook_event_name="UserPromptSubmit")]
+        status = str(d.get("status") or "").lower()
+        if status in ("completed", "done", "success", "finished"):
+            return [dict(base, hook_event_name="Stop")]
+        if status in ("failed", "error", "canceled", "cancelled", "aborted"):
+            return [dict(base, hook_event_name="StopFailure", error="本轮执行中断")]
+        return []
+
+    if kind != "plan_item":
+        return []
+
+    tc = d.get("tool_call_info") if isinstance(d.get("tool_call_info"), dict) else {}
+    name = str(tc.get("name") or "").strip()
+    timing = d.get("timing") if isinstance(d.get("timing"), dict) else {}
+    result = tc.get("result") if isinstance(tc.get("result"), dict) else {}
+    stamp = (_trae_ms(timing.get("tool_call_finished_at_ms"))
+             or _trae_ms(timing.get("tool_call_started_at_ms"))
+             or _trae_ms(timing.get("generated_at_ms")))
+    if stamp and time.time() - stamp > TRAE_FRESH:
+        return []
+
+    if not name:                       # 纯文本回答片段
+        return [] if result else [dict(base, hook_event_name="PostToolUse", _label="整理回答")]
+
+    label = tool_label(name, json.dumps(tc.get("params") or {}, ensure_ascii=False))
+    if result and timing.get("tool_call_finished_at_ms"):
+        status = str(result.get("status") or "").lower()
+        if status and status not in ("success", "succeeded", "ok", "completed"):
+            return [dict(base, hook_event_name="PostToolUse", tool_name=name,
+                         _label=f"{label}失败")]
+        return [dict(base, hook_event_name="PostToolUse", tool_name=name, _label=label,
+                     _resolves_input=name.lower() in ASK_TOOLS)]
+    return [dict(base, hook_event_name="PreToolUse", tool_name=name, _label=label)]
+
+
 PARSERS = {"codex": parse_codex, "claude": parse_claude, "codebuddy": parse_buddy,
-           "workbuddy": parse_buddy, "zcode": parse_zcode}
+           "workbuddy": parse_buddy, "zcode": parse_zcode, "trae": parse_trae}
 
 
 def _path_key(path):
@@ -345,8 +435,10 @@ LEGACY_PROJECT_DIRS = {
     _path_key(HOME / ".workbuddy" / "sessions"): "workbuddy",
     _path_key(HOME / ".zcode" / "cli"): "zcode",
 }
+TRAE_HUB = HOME / ".trae-cn" / "hub_event_cache" / "TraeCode"
 TRAE_WORKTREES = _path_key(HOME / ".trae-cn" / "worktrees")
 TRAE_LOGS = _path_key(APPDATA / "Trae CN" / "logs")
+TRAE_LEGACY = {_path_key(HOME / ".trae-cn" / "memory"), TRAE_WORKTREES, TRAE_LOGS}
 CODEX_ROLLOUT_ID = re.compile(r"([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$", re.I)
 TRAE_PRESENCE = {"session_id": "__trae_process__", "_name": "Trae",
                  "_label": "应用运行中"}
@@ -388,6 +480,7 @@ class Hub:
         self._ctx = {}          # path -> {"cwd":..., "model":..., "session_id":...}
         self._compressed = {}   # (agent_id, path) -> ((size, mtime), last seq)
         self._trae_running = False
+        self._trae_done = {}     # trae 文件 -> 是否已收尾
         self._last_scan = 0.0
         self._presence = set()
         self._presence_at = 0.0
@@ -419,6 +512,11 @@ class Hub:
                     continue
                 agent.platform, agent.path, agent.custom = platform, str(target), False
                 changed = True
+            # Trae 旧版本盯的是 memory / worktrees / 日志，现在改盯事件缓存。
+            if agent.platform == "trae" and _path_key(agent.path) in TRAE_LEGACY:
+                if TRAE_HUB.is_dir():
+                    agent.path = str(TRAE_HUB)
+                    changed = True
         return changed
 
     def save(self):
@@ -552,10 +650,14 @@ class Hub:
             if refresh or a.id not in self._files:
                 self._files[a.id] = self._agent_files(a)
             for f in self._files.get(a.id, []):
-                if a.platform == "deepseek_harness":
-                    self._read_harness(a, f)
-                else:
-                    self._tail(a, f)
+                try:
+                    if a.platform == "deepseek_harness":
+                        self._read_harness(a, f)
+                    else:
+                        self._tail(a, f)
+                except Exception as e:          # 单个 Agent 出错不影响其他 Agent
+                    self.error = f"{a.name}: {e}"
+                    continue
         trae = [a for a in enabled if a.platform == "trae"]
         running = bool(trae and not any(self._files.get(a.id) for a in trae)
                        and "trae" in self.presence())
@@ -564,8 +666,34 @@ class Hub:
                             hook_event_name="SessionStart" if running else "SessionEnd"))
             self._trae_running = running
 
+        # Trae 的事件流没有「本轮完成」标记：文件安静一段时间就收尾。
+        for a in trae:
+            for f in self._files.get(a.id, []):
+                try:
+                    quiet = now - f.stat().st_mtime
+                except OSError:
+                    continue
+                key = str(f)
+                ctx = self._ctx.get(key) or {}
+                sid = ctx.get("session_id") or f.stem
+                cwd = ctx.get("cwd") or ""
+                if quiet <= TRAE_IDLE:
+                    self._trae_done[key] = False
+                    continue
+                if self._trae_done.get(key):
+                    continue
+                if self.store.status_of(self.store.make_key("trae", {"session_id": sid, "cwd": cwd})) == NEEDS_YOU:
+                    continue
+                self.store.feed("trae", {"session_id": sid, "cwd": cwd,
+                                         "_name": a.name, "hook_event_name": "Stop"})
+                self._trae_done[key] = True
+
     def _read_harness(self, agent, path):
-        import zstandard
+        try:
+            import zstandard
+        except ImportError:
+            self.error = "缺少 zstandard，暂不读取 DeepSeek Harness 会话"
+            return
 
         key = (agent.id, str(path))
         stat = path.stat()
@@ -630,6 +758,40 @@ class Hub:
         self._compressed[key] = signature, latest
 
     @staticmethod
+    def _seed_trae(path):
+        """从文件头部取一次会话上下文（会话 id / 工作目录 / 模型）。"""
+        out = {}
+        try:
+            with path.open("rb") as f:
+                for _ in range(60):
+                    line = f.readline(1 << 20)
+                    if not line:
+                        break
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "metadata":
+                        continue
+                    d = _trae_data(obj)
+                    if d.get("session_id"):
+                        out["session_id"] = d["session_id"]
+                    ctx = d.get("user_message_context")
+                    if isinstance(ctx, dict):
+                        info = ctx.get("model_info")
+                        if isinstance(info, dict):
+                            out["model"] = info.get("display_model_name") or info.get("model_name")
+                        for item in ctx.get("parsed_query") or []:
+                            if isinstance(item, dict) and item.get("folderPath"):
+                                out["cwd"] = _clean_win_path(item["folderPath"])
+                                break
+                    if out.get("cwd"):
+                        break
+        except OSError:
+            pass
+        return out
+
+    @staticmethod
     def _token_count(value):
         return value if type(value) is int and value >= 0 else 0
 
@@ -664,6 +826,22 @@ class Hub:
         elif platform == "zcode" and obj.get("event") == "tool.call.started" and obj.get("sessionId"):
             key = obj.get("toolCallId") or obj.get("spanId") or timestamp
             self.store.record_usage((platform, obj["sessionId"], "call", key), timestamp, calls=1)
+        elif platform == "trae":
+            seq = obj.get("seq")
+            if kind == "token_usage":
+                d = _trae_data(obj)
+                tokens = d.get("completion_tokens")
+                if isinstance(tokens, int) and tokens > 0:
+                    self.store.record_usage((platform, path.stem, "tokens", seq),
+                                            time.time() * 1000, tokens=tokens)
+            elif kind == "plan_item":
+                d = _trae_data(obj)
+                tc = d.get("tool_call_info") if isinstance(d.get("tool_call_info"), dict) else {}
+                timing = d.get("timing") if isinstance(d.get("timing"), dict) else {}
+                result = tc.get("result") if isinstance(tc.get("result"), dict) else {}
+                if tc.get("name") and result.get("status") and timing.get("tool_call_finished_at_ms"):
+                    self.store.record_usage((platform, path.stem, "call", d.get("id") or seq),
+                                            time.time() * 1000, calls=1)
 
     def _tail(self, agent, path):
         key = (agent.id, str(path))
@@ -689,6 +867,8 @@ class Hub:
                         }
                 except (OSError, ValueError, AttributeError):
                     pass
+            elif agent.platform == "trae":
+                self._ctx[str(path)] = self._seed_trae(path)
         if size < offset:          # 文件被截断/轮转
             offset = 0
             self._offsets[key] = 0
@@ -737,6 +917,12 @@ class Hub:
             for ev in parser(obj, path, agent.name):
                 if ev.get("hook_event_name") == "__meta__":
                     continue
+                if ev.get("cwd"):
+                    ctx["cwd"] = ev["cwd"]
+                if ev.get("session_id"):
+                    ctx["session_id"] = ev["session_id"]
+                if ev.get("model"):
+                    ctx["model"] = ev["model"]
                 if ev.get("_quiet"):
                     continue
                 if not ev.get("cwd"):
