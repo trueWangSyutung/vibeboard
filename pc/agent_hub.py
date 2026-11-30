@@ -58,8 +58,7 @@ CATALOG = {
     "trae": {
         "label": "Trae",
         "kind": "会话日志",
-        "dirs": [HOME / ".trae-cn" / "hub_event_cache" / "TraeCode",
-                 HOME / ".trae-cn" / "sessions", HOME / ".trae" / "sessions"],
+        "dirs": [HOME / ".trae-cn", HOME / ".trae"],
         "procs": ["trae cn", "trae-cn", "trae"],
     },
     "deepseek_harness": {
@@ -360,14 +359,55 @@ def _clean_win_path(value):
 
 TRAE_FRESH = 15 * 60          # 只认 15 分钟内的事件，避免启动时重放历史
 TRAE_IDLE = 150               # 文件安静这么久，就认为这一轮结束
+TRAE_MEMORY_FRESH = 60 * 60   # 会话摘要保留一小时，作为事件流被清空后的兜底
+
+
+def _trae_cwd(path):
+    """memory/projects/-c-Users-me-Desktop-A--p2-xxx/20261130/... → C:\\Users\\me\\Desktop\\A"""
+    try:
+        folder = path.parent.parent.name
+    except (AttributeError, IndexError):
+        return ""
+    seg = folder.split("--")[0].strip("-")
+    if not seg:
+        return ""
+    bits = seg.split("-")
+    if len(bits) > 1 and len(bits[0]) == 1:
+        return f"{bits[0].upper()}:\\" + "\\".join(bits[1:])
+    return "\\".join(bits)
+
+
+def _trae_memory_events(obj, path, agent_name):
+    """Trae 的会话摘要（memory/.../session_memory_*.jsonl），一轮一行。"""
+    stamp = 0.0
+    raw_time = str(obj.get("message_summary_time") or "")
+    if raw_time:
+        try:
+            stamp = time.mktime(time.strptime(raw_time, "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            stamp = 0.0
+    if stamp and time.time() - stamp > TRAE_MEMORY_FRESH:
+        return []
+
+    sid = path.stem.replace("session_memory_", "")
+    base = {"_name": agent_name, "session_id": sid, "cwd": _trae_cwd(path)}
+    actions = [str(a) for a in (obj.get("actions") or []) if a]
+    label = actions[-1] if actions else str(obj.get("intent") or "")
+    outcome = str(obj.get("outcome") or "")
+    out = [dict(base, hook_event_name="UserPromptSubmit")]
+    if label:
+        out.append(dict(base, hook_event_name="PreToolUse", _label=label[:24]))
+    out.append(dict(base, hook_event_name="PostToolUse", _label=(outcome or label or "整理回答")[:24]))
+    out.append(dict(base, hook_event_name="Stop", _hold=600,
+                    _label=(outcome or label or "任务完成")[:20]))
+    return out
 
 
 def parse_trae(obj, path, agent_name):
-    """Trae CN / Trae Code 的 hub_event_cache/*.jsonl。
+    """Trae CN / Trae Code：实时事件流 + 会话摘要两种文件。"""
+    if "intent" in obj and ("actions" in obj or "outcome" in obj):
+        return _trae_memory_events(obj, path, agent_name)
 
-    每行 {task_id, seq, type, data}；type 里真正有用的是
-    metadata（用户提问）和 plan_item（工具调用开始/结束）。
-    """
     kind = obj.get("type")
     d = _trae_data(obj)
     if not d:
@@ -435,10 +475,13 @@ LEGACY_PROJECT_DIRS = {
     _path_key(HOME / ".workbuddy" / "sessions"): "workbuddy",
     _path_key(HOME / ".zcode" / "cli"): "zcode",
 }
-TRAE_HUB = HOME / ".trae-cn" / "hub_event_cache" / "TraeCode"
+TRAE_HUB = HOME / ".trae-cn"
 TRAE_WORKTREES = _path_key(HOME / ".trae-cn" / "worktrees")
 TRAE_LOGS = _path_key(APPDATA / "Trae CN" / "logs")
-TRAE_LEGACY = {_path_key(HOME / ".trae-cn" / "memory"), TRAE_WORKTREES, TRAE_LOGS}
+TRAE_LEGACY = {_path_key(HOME / ".trae-cn" / "memory"),
+               _path_key(HOME / ".trae-cn" / "hub_event_cache" / "TraeCode"),
+               _path_key(HOME / ".trae-cn" / "sessions"),
+               TRAE_WORKTREES, TRAE_LOGS}
 CODEX_ROLLOUT_ID = re.compile(r"([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$", re.I)
 TRAE_PRESENCE = {"session_id": "__trae_process__", "_name": "Trae",
                  "_label": "应用运行中"}
@@ -631,8 +674,30 @@ class Hub:
         out.sort(key=lambda f: f.stat().st_mtime, reverse=True)
         return out[:limit]
 
+    def _trae_files(self, root):
+        """Trae 有两处数据：实时事件流（会话结束会被清）和会话摘要（长期保留）。"""
+        base = Path(root)
+        hub = base / "hub_event_cache" / "TraeCode"
+        if not hub.is_dir() and (base / "TraeCode").is_dir():
+            hub = base / "TraeCode"
+        files = []
+        if hub.is_dir():
+            files += self._collect(hub, limit=8)
+        mem = base / "memory" / "projects"
+        if mem.is_dir():
+            files += self._collect(mem, pattern="session_memory_*.jsonl", limit=8)
+        def mtime(f):
+            try:
+                return f.stat().st_mtime
+            except OSError:
+                return 0.0
+        files.sort(key=mtime, reverse=True)
+        return files[:8]
+
     def _agent_files(self, agent):
         root = Path(agent.path)
+        if agent.platform == "trae":
+            return self._trae_files(root)
         # Trae 的 worktrees 是项目副本，里面可能包含其他工具的日志。
         if agent.platform == "trae" and _path_key(root) in (TRAE_WORKTREES, TRAE_LOGS):
             return []
@@ -667,8 +732,11 @@ class Hub:
             self._trae_running = running
 
         # Trae 的事件流没有「本轮完成」标记：文件安静一段时间就收尾。
+        # 只对实时事件流生效——摘要文件自带 outcome，不需要也不该再补 Stop。
         for a in trae:
             for f in self._files.get(a.id, []):
+                if "hub_event_cache" not in str(f):
+                    continue
                 try:
                     quiet = now - f.stat().st_mtime
                 except OSError:
@@ -867,7 +935,7 @@ class Hub:
                         }
                 except (OSError, ValueError, AttributeError):
                     pass
-            elif agent.platform == "trae":
+            elif agent.platform == "trae" and "hub_event_cache" in str(path):
                 self._ctx[str(path)] = self._seed_trae(path)
         if size < offset:          # 文件被截断/轮转
             offset = 0

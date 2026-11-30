@@ -37,7 +37,7 @@ import agent_hub
 import notify_center
 import vibe_core
 
-SERVICE_VERSION = "1.3.1"
+SERVICE_VERSION = "1.3.2"
 DEFAULT_PORT = 8788
 PORT_SPAN = 12
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"

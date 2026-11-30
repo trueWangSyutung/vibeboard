@@ -41,7 +41,7 @@ except Exception:
     HAS_PIL = False
 
 APP_NAME = "VibeBoard"
-APP_VER = "1.2.1"
+APP_VER = "1.2.2"
 
 FONT = "Microsoft YaHei UI"
 FONT_DISPLAY = "Segoe UI Variable Display"

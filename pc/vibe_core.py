@@ -129,7 +129,7 @@ class Store:
     def make_key(platform, raw):
         sid = (raw.get("session_id") or raw.get("sessionId") or raw.get("id")
                or raw.get("conversation_id") or "default")
-        if platform == "codex":
+        if platform in ("codex", "trae"):   # 会话 id 本身唯一，避免同一会话因工作目录变化裂成两张卡
             return f"{platform}:{sid}"
         return f"{platform}:{project_name(raw.get('cwd') or raw.get('workspace') or '')}:{sid}"
 
@@ -272,8 +272,9 @@ class Store:
                 a["action"] = "等待你的确认"
             else:
                 a["status"] = DONE
-                a["action"] = "任务完成"
+                a["action"] = raw.get("_label") or "任务完成"
                 a["finished"] = now
+                a["hold"] = raw.get("_hold") or 0
 
         elif ev in ("SessionEnd", "session_end"):
             a["status"] = IDLE
@@ -284,7 +285,8 @@ class Store:
         now = time.time()
         with self.lock:
             for a in self.agents.values():
-                if a["status"] == DONE and a["finished"] and now - a["finished"] > self.done_hold:
+                hold = a.get("hold") or self.done_hold
+                if a["status"] == DONE and a["finished"] and now - a["finished"] > hold:
                     a["status"] = IDLE
                     a["action"] = ""
 
