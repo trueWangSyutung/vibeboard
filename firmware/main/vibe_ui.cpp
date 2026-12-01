@@ -272,6 +272,19 @@ static std::string ago_text(int64_t ts, int64_t now)
     return std::to_string((long long)(d / 86400)) + " 天前";
 }
 
+// 偏好读缓存：NVS 每次打开都要走 flash，渲染路径上不能每秒读好几次
+static bool pref_hl(void)
+{
+    static int64_t at;
+    static bool value = true;
+    const int64_t now = esp_timer_get_time() / 1000;
+    if (!at || now - at > 3000) {
+        at = now;
+        value = vibe_pref_get("notify_hl", 1) != 0;
+    }
+    return value;
+}
+
 // 同一类操作 600ms 内只发一次，防止连点把串口刷满
 static bool cmd_guard(int slot)
 {
@@ -927,7 +940,7 @@ static void build_settings_page(void)
 
     lv_obj_t *hl = new_label(display, &vf_16, C_TEXT, "新通知高亮");
     lv_obj_set_pos(hl, 12, 62);
-    new_switch(display, &s_sw_highlight, 420, 62, "notify_hl", true);
+    new_switch(display, &s_sw_highlight, 404, 62, "notify_hl", true);
 
     /* 存储 */
     lv_obj_t *storage = settings_card(list, "存储", 74);
@@ -1255,7 +1268,7 @@ static void render_notif(const VibeSnapshot &snap, bool link_ok)
 
     // 新通知到达：弹一次提示（同一秒内多条只提示最新的）
     static int64_t last_top_ts = 0;
-    if (vibe_pref_get("notify_hl", 1) != 0 && !snap.notifications.empty()) {
+    if (pref_hl() && !snap.notifications.empty()) {
         const VibeNotice &top = snap.notifications[0];
         if (top.ts > last_top_ts) {
             if (last_top_ts > 0 && snap.ts - top.ts <= 15) {
@@ -1276,7 +1289,7 @@ static void render_notif(const VibeSnapshot &snap, bool link_ok)
             continue;
         }
         const VibeNotice &n = snap.notifications[i];
-        const bool hl_on = vibe_pref_get("notify_hl", 1) != 0;
+        const bool hl_on = pref_hl();
         const bool unread = hl_on && snap.notification_unread > 0 &&
                             i < snap.notification_unread;
 
