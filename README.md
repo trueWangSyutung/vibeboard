@@ -50,7 +50,7 @@
 **电脑端**
 
 - 零配置：自动发现本机装了哪些 AI 工具，直接读它们的会话文件，**不需要 hook / 插件**
-- Windows 通知同步：直接读系统通知数据库，不装 MSIX、不签证书、不弹授权
+- 系统通知同步：Windows 读通知库（不装 MSIX、不签证书）、macOS 读通知中心、Linux 旁听 D-Bus
 - 常驻后台服务 + 系统托盘：关掉窗口、甚至不打开面板，小屏照样刷新
 - 可添加任意自定义智能体（选类型 + 指目录）
 - Fluent 风格面板，浅色 / 深色 / 跟随系统，设备图里叠加**实时屏幕镜像**
@@ -81,7 +81,7 @@
   若提示「已损坏」，执行 `xattr -dr com.apple.quarantine /Applications/VibeBoard.app`。
 - Linux：`sudo dpkg -i vibeboard_1.6.0_amd64.deb`，然后 `vibeboard`；
   串口要先 `sudo usermod -aG dialout $USER` 再重新登录，否则连不上小屏。
-- 两个平台上**读不到系统通知**（那是 Windows 独有的库），会话卡片、天气、新闻、相册都正常。
+- 通知也能读：macOS 要给它「完全磁盘访问权限」，Linux 走 D-Bus 旁听（只收登录之后收到的）。
 
 打这两个包的方式见 [docs/跨平台构建.md](docs/跨平台构建.md)。
 
@@ -197,17 +197,24 @@ VibeBoard.exe --uninstall   # 取消开机自启 + 停止
 
 ---
 
-## Windows 通知
+## 系统通知
 
-电脑端直接读 `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`：
-把库文件连同 `-wal` 快照到临时目录，解析 `Notification` 表里的 toast XML，取出应用名、标题、正文。
+三个平台拿通知的办法不一样，接口和显示是同一套：
+
+- **Windows**：读 `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`，
+  把库连同 `-wal` 快照到临时目录，解析 `Notification` 表里的 toast XML；
+- **macOS**：读通知中心的 `db2/db`（`~/Library/Group Containers/group.com.apple.usernoted/db2/db`，
+  旧版本在 `/private/var/folders/...`），`record.data` 是 bplist，取 `req.tit` / `req.body`。
+  需要在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里勾上 VibeBoard，改完要重开应用；
+- **Linux**：用 `dbus-monitor` 旁听会话总线上 `org.freedesktop.Notifications.Notify` 的调用，
+  只读，不替换 dunst / GNOME Shell 的通知守护进程。只能看到本次登录之后到达的通知。
 
 - 不用 MSIX、不用测试证书、不用 `UserNotificationListener` 的授权弹窗——普通进程即可读取
-- 每 2.5 秒检查库文件变化，去重后保留最近 60 条；小屏只收最近 4 条
+- 每 2.5 秒检查一次，去重后保留最近 60 条；小屏只收最近 4 条
 - 小屏通知页显示「标题 + 正文」两行，2 分钟内到达的条目带橙色高亮条，状态栏徽标变成「通知 19*」
 - 应用名按 AUMID 映射成可读名（`OpenAI.Codex_2p2nqsd0c76g0!App` → `Codex`），自己发的通知会被过滤
 - 接口：`GET /api/notifications?limit=30`、`POST /api/notifications/read`、`POST /api/notifications/clear`
-- 面板「设备 · Windows 通知」里看完整列表，托盘菜单可一键标为已读
+- 面板「通知」里看完整列表，托盘菜单可一键标为已读
 - 读取失败不影响主链路：小屏显示「通知同步未开启」，原因写在服务日志里
 
 > 只读通知库，不改动系统数据；通知内容不会离开本机。
@@ -345,8 +352,10 @@ py -3 tools\build_dist.py   :: Windows：出 dist\VibeBoard-<版本>-win-x64.exe
 
 - macOS 出 `.app` + `.dmg`（`hdiutil`），Linux 出 `.deb`（`dpkg-deb`）+ `.tar.gz`。
   **PyInstaller 不能交叉编译**，在哪个系统跑就只出那个系统的包。
-- 推一个 `v*` tag，GitHub Actions 会在四台机器上并行出全部包并挂到 Release：
-  `windows-latest` / `macos-14`(arm64) / `macos-13`(x64) / `ubuntu-22.04`。
+- 推一个 `v*` tag，GitHub Actions 会在四台机器上并行出全部包，并统一发到
+  [VibeBoard-Release](https://github.com/trueWangSyutung/VibeBoard-Release/releases)
+  （`windows-latest` / `macos-14`(arm64) / `macos-13`(x64) / `ubuntu-22.04`）。
+  跨仓库发布需要一个 `RELEASE_TOKEN` secret，见文档。
 - 细节（签名、串口权限、平台差异表）见 [docs/跨平台构建.md](docs/跨平台构建.md)。
 
 ---
@@ -370,8 +379,8 @@ py -3 tools\build_dist.py   :: Windows：出 dist\VibeBoard-<版本>-win-x64.exe
   触摸不通不影响状态显示与自动告警。
 - **额度 `quota`**：协议已预留，界面暂未展示。
 - 面板镜像按 1 秒刷新，设备实际刷新约 200 ms 一次，拖窗口时会有轻微延迟。
-- **macOS / Linux**：本机通知读取不可用（Windows 独有的通知库）；托盘图标在部分 Linux 桌面上
-  需要 AppIndicator 才会出现，不出现不影响使用——面板照常能开，后台服务照常跑。
+- **macOS / Linux**：托盘图标在部分 Linux 桌面上需要 AppIndicator 才会出现，不出现不影响使用——
+  面板照常能开，后台服务照常跑。macOS 的通知要先给「完全磁盘访问权限」，否则通知页会提示读不到。
 
 ## 许可
 

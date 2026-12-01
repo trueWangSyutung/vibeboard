@@ -31,6 +31,7 @@ sys.path.insert(0, str(paths.res_dir()))
 
 import agent_hub                                        # noqa: E402
 import feed_config                                      # noqa: E402
+import notify_center                                    # noqa: E402
 import service_client                                   # noqa: E402
 import ui_fonts                                         # noqa: E402
 import ui_kit                                           # noqa: E402
@@ -1084,7 +1085,7 @@ class App(tk.Tk):
         unread = int(n.get("unread") or 0)
         try:
             if n.get("ok"):
-                text = (f"已在后台读取通知中心 · 共 {count} 条"
+                text = (f"已在后台读取{n.get('source') or '系统通知'} · 共 {count} 条"
                         + (f"，{unread} 条未读" if unread else ""))
                 self.dev_notice_dot.set_text("已同步", t.success)
                 self.dev_notice_lbl.configure(fg=t.text2)
@@ -2462,12 +2463,14 @@ class NotifDialog(tk.Toplevel):
 
         head = tk.Frame(wrap, bg=t.bg)
         head.pack(fill="x")
-        tk.Label(head, text="Windows 通知", bg=t.bg, fg=t.text,
+        tk.Label(head, text="系统通知", bg=t.bg, fg=t.text,
                  font=(FONT, 14, "bold")).pack(side="left")
         self.badge = Badge(head, t, "", t.text3)
         self.badge.pack(side="right")
-        tk.Label(wrap, text="直接读取系统通知中心，不需要安装组件或插件。",
-                 bg=t.bg, fg=t.text3, font=(FONT, 9)).pack(anchor="w", pady=(dp(2), dp(10)))
+        tk.Label(wrap, text=notify_center.hint(),
+                 bg=t.bg, fg=t.text3, font=(FONT, 9),
+                 wraplength=dp(620), justify="left").pack(anchor="w",
+                                                          pady=(dp(2), dp(10)))
 
         self.area = ScrollArea(wrap, t, bg=t.bg)
         self.area.pack(fill="both", expand=True)

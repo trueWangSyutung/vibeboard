@@ -10,15 +10,20 @@ Windows 把通知都存在 ``%LOCALAPPDATA%\\Microsoft\\Windows\\Notifications\\
 ``UserNotificationListener`` 对非商店应用不开放的那部分能力。
 """
 
+import glob
 import os
+import plistlib
+import queue
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote
 from xml.etree import ElementTree
 
 LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
@@ -167,6 +172,8 @@ def parse_payload(payload):
 
 class NotifyCenter:
     """Windows 通知读取器。线程里定时轮询，对外只暴露快照。"""
+
+    SOURCE = "Windows 通知中心"
 
     def __init__(self, interval=POLL_INTERVAL, db_dir=None):
         self.interval = interval
@@ -349,7 +356,7 @@ class NotifyCenter:
             ok, err, at = self.ok, self.error, self.at
         return {
             "ok": ok, "count": total, "unread": unread, "at": at,
-            "error": err, "source": "Windows 通知中心",
+            "error": err, "source": self.SOURCE,
             "read_ts": self.read_ts, "items": items,
         }
 
@@ -391,17 +398,313 @@ class NotifyCenter:
         return True
 
 
+# ---------------------------------------------------------------- 通用：事件型
+#
+# macOS 和 Linux 都没有「可以事后查询」的通知库：
+# 通知是系统发给通知守护进程的一条消息，库是私有的或者根本不存在。
+# 所以这两个平台只能拿实时事件，保留本次运行以来收到的那些。
+
+
+class LiveNotify(NotifyCenter):
+    """拿到一批新通知就并进列表；子类只要实现 _collect()。"""
+
+    SOURCE = "系统通知"
+
+    def __init__(self):
+        super().__init__()
+        self.items = []
+        self.count = 0
+        self.ok = False
+        self.error = ""
+        self._ids = []
+
+    def _collect(self):
+        """返回这一轮新出现的通知（最新在前）。"""
+        return []
+
+    def poll(self):
+        try:
+            rows = self._collect()
+        except Exception as e:
+            self.ok = False
+            self.error = str(e)
+            return self.items
+
+        fresh = []
+        for r in rows:
+            key = r.get("id")
+            if key is None or key in self._ids:
+                continue
+            self._ids.append(key)
+            fresh.append(r)
+        if len(self._ids) > 600:              # 只留最近的 id，别让内存一直涨
+            self._ids = self._ids[-400:]
+
+        if not self.ok:
+            # 这一轮没报错，说明读通了；哪怕一条都没有，也算「已连接」
+            self.ok = True
+            self.error = ""
+            self.at = time.time()
+
+        if fresh:
+            with self._lock:
+                self.items = (fresh[::-1] + self.items)[:MAX_ITEMS]
+                self.count = min(9999, self.count + len(fresh))
+                self.ok = True
+                self.error = ""
+                self.at = time.time()
+            for e in fresh[:3]:
+                if self.on_new:
+                    try:
+                        self.on_new(e)
+                    except Exception:
+                        pass
+        return self.items
+
+    def clear(self):
+        with self._lock:
+            self.items = []
+            self.count = 0
+        self._ids = []
+        return True
+
+
+class LinuxNotify(LiveNotify):
+    """Linux：旁听 D-Bus 上的 org.freedesktop.Notifications.Notify。
+
+    不去抢通知守护进程的名字（那样会顶掉用户自己的通知），
+    而是用 dbus-monitor 在会话总线上监听 Notify 调用。
+    """
+
+    SOURCE = "桌面通知（D-Bus）"
+
+    def __init__(self):
+        super().__init__()
+        self._queue = queue.Queue()
+        self._proc = None
+        self._reader = None
+        self._seq = 0
+        self._fatal = ""
+
+    def start(self):
+        super().start()
+        if self._reader and self._reader.is_alive():
+            return
+        self._reader = threading.Thread(target=self._listen, name="notify-dbus",
+                                        daemon=True)
+        self._reader.start()
+
+    def _listen(self):
+        exe = shutil.which("dbus-monitor")
+        if not exe:
+            self._fatal = "没找到 dbus-monitor（Debian/Ubuntu 上装 dbus 包就有）"
+            self.ok = False
+            return
+        try:
+            self._proc = subprocess.Popen(
+                [exe, "--session",
+                 "interface='org.freedesktop.Notifications',member='Notify'"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", bufsize=1)
+        except Exception as e:
+            self._fatal = "启动 dbus-monitor 失败：%s" % e
+            self.ok = False
+            return
+        self._scan(self._proc.stdout)
+
+    def _scan(self, lines):
+        """逐行解析 dbus-monitor 的输出；一条消息以空行结束。"""
+        args = []
+        for line in lines:
+            if line.startswith(("method call", "signal ", "method return", "error ")):
+                args = []
+                continue
+            if not line.strip():
+                if args:
+                    self._emit(args)
+                args = []
+                continue
+            # 只看消息的第一层参数，数组/字典里更深缩进的字符串不算
+            m = re.match(r'^ {3}(string|uint32|int32|boolean|byte) (.*)$', line.rstrip("\n"))
+            if m:
+                args.append((m.group(1), m.group(2)))
+
+    def _emit(self, args):
+        strings = [v for t, v in args if t == "string"]
+        # Notify 的参数顺序：app_name, replaces_id, app_icon, summary, body
+        if len(strings) < 4:
+            return
+        app, _icon, title, body = strings[0], strings[1], strings[2], strings[3]
+        title, body = _dbus_text(title), _dbus_text(body)
+        if not title and not body:
+            return
+        app = _dbus_text(app) or "通知"
+        self._seq += 1
+        self._queue.put({"id": ("dbus", self._seq), "app": app, "app_id": app,
+                         "title": title, "body": body, "ts": time.time()})
+
+    def _collect(self):
+        if self._fatal:
+            raise RuntimeError(self._fatal)
+        rows = []
+        while True:
+            try:
+                rows.append(self._queue.get_nowait())
+            except queue.Empty:
+                break
+        return rows
+
+
+def _dbus_text(s):
+    """dbus-monitor 输出的字符串带引号和转义。"""
+    if not s:
+        return ""
+    s = s.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1]
+    return (s.replace('\\"', '"').replace("\\n", " ").replace("\\t", " ")
+             .replace("\\\\", "\\")).strip()
+
+
+class MacNotify(LiveNotify):
+    """macOS：读通知中心自己的 SQLite。
+
+    路径是 com.apple.notificationcenter/db2/db，record 表的 data 字段是 bplist，
+    里面 req 段有标题和正文。系统默认不让普通进程读这个库，需要在
+    「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里勾上 VibeBoard。
+    """
+
+    SOURCE = "通知中心（macOS）"
+
+    def __init__(self):
+        super().__init__()
+        self._denied = ""
+
+    def _find_db(self):
+        cands = [Path.home() / "Library" / "Group Containers"
+                 / "group.com.apple.usernoted" / "db2" / "db"]
+        for pat in ("/private/var/folders/*/*/0/com.apple.notificationcenter/db2/db",
+                    "/var/folders/*/*/0/com.apple.notificationcenter/db2/db"):
+            cands += [Path(p) for p in glob.glob(pat)]
+        for p in cands:
+            if p.exists():
+                return p
+        return None
+
+    def _snapshot(self):
+        src = self._find_db()
+        if not src:
+            raise RuntimeError("没找到通知中心数据库，通常是没给「完全磁盘访问权限」")
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        dst = CACHE_DIR / "mac_notifications.db"
+        for suffix in ("", "-wal", "-shm"):
+            s = Path(str(src) + suffix)
+            if s.exists():
+                try:
+                    shutil.copy2(s, Path(str(dst) + suffix))
+                except OSError as e:
+                    raise RuntimeError("复制通知数据库失败（%s），请检查「完全磁盘访问权限」" % e)
+        return dst
+
+    def _collect(self):
+        db = self._snapshot()
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % quote(str(db)), uri=True,
+                                  timeout=2.0)
+        except Exception as e:
+            raise RuntimeError("打不开通知数据库（%s）" % e)
+        try:
+            cols = [r[1] for r in con.execute("PRAGMA table_info(record)")]
+            if not cols:
+                raise RuntimeError("通知库里没有 record 表（系统版本可能变了）")
+            idc = "rec_id" if "rec_id" in cols else cols[0]
+            datec = next((c for c in ("delivered_date", "deliveredDate", "date")
+                          if c in cols), None)
+            order = " ORDER BY %s DESC" % datec if datec else ""
+            sel = "%s, data" % idc + (", %s" % datec if datec else "")
+            rows = con.execute("SELECT %s FROM record%s LIMIT 40" % (sel, order)).fetchall()
+        except sqlite3.OperationalError as e:
+            raise RuntimeError("读通知数据库失败（%s），多半是缺「完全磁盘访问权限」" % e)
+        finally:
+            con.close()
+
+        out = []
+        for row in rows:
+            rid, blob = row[0], row[1]
+            ts = _apple_ts(row[2]) if len(row) > 2 else 0
+            try:
+                d = plistlib.loads(blob)
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            req = d.get("req") or {}
+            if not isinstance(req, dict):
+                continue
+            title = _plain(req.get("tit"))
+            body = _plain(req.get("body"))
+            if not title and not body:
+                continue
+            app = _plain(d.get("app")) or "通知"
+            app = app.rsplit(".", 1)[-1].replace("-", " ").title() or app
+            out.append({"id": ("mac", rid), "app": app, "app_id": _plain(d.get("app")),
+                        "title": title, "body": body,
+                        "ts": ts or time.time()})
+        return out
+
+
+def _plain(v):
+    """bplist 里的值可能是字符串、字节或缺失。"""
+    if isinstance(v, bytes):
+        try:
+            return v.decode("utf-8", "ignore").strip()
+        except Exception:
+            return ""
+    if isinstance(v, str):
+        return v.strip()
+    return ""
+
+
+def _apple_ts(v):
+    """Core Data 时间：2001-01-01 起的秒（有的版本是纳秒）。"""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return 0
+    if x > 1e12:            # 纳秒
+        x /= 1e9
+    if x <= 0:
+        return 0
+    return int(x + 978307200)
+
+
 # ---------------------------------------------------------------- 单例
 
 _default = None
 _default_lock = threading.Lock()
 
 
+def hint():
+    """界面上那句「怎么读到的」说明，按平台给。"""
+    if sys.platform == "win32":
+        return "直接读取系统通知库，不需要安装组件或插件。"
+    if sys.platform == "darwin":
+        return ("读取 macOS 通知中心的数据库；首次使用要在「系统设置 → 隐私与安全性 → "
+                "完全磁盘访问权限」里勾上 VibeBoard。")
+    return ("旁听 D-Bus 上的桌面通知，不替换系统通知守护进程；"
+            "只显示本次登录之后收到的那些。")
+
+
 def default():
     global _default
     with _default_lock:
         if _default is None:
-            _default = NotifyCenter()
+            if sys.platform == "win32":
+                _default = NotifyCenter()
+            elif sys.platform == "darwin":
+                _default = MacNotify()
+            else:
+                _default = LinuxNotify()
         return _default
 
 

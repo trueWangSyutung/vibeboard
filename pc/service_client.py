@@ -307,7 +307,7 @@ class ServiceClient:
         except Exception:
             pass
         self.notifications = {"ok": True, "count": 0, "unread": 0, "items": [],
-                              "source": "Windows 通知中心"}
+                              "source": "系统通知"}
         return True
 
     def logs(self, lines=200):

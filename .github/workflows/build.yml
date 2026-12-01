@@ -2,12 +2,17 @@ name: build
 
 # 打包只能在各自的系统上做（PyInstaller 不支持交叉编译），
 # 所以这里放三台机器并行：Windows 出 exe，macOS 出 dmg，Linux 出 deb。
+# 产物统一发到 trueWangSyutung/VibeBoard-Release（不是源码仓库），
+# 需要在该仓库有写权限的 PAT，存为 secret：RELEASE_TOKEN。
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
   pull_request:
     paths: ["pc/**", ".github/workflows/build.yml"]
+
+env:
+  RELEASE_REPO: trueWangSyutung/VibeBoard-Release
 
 jobs:
   dist:
@@ -66,12 +71,38 @@ jobs:
             pc/dist/*.tar.gz
           if-no-files-found: error
 
-      - name: 附到 Release
+      # 四台机器会同时跑到这里，所以「建 Release」要容忍已被别的 job 建好
+      - name: 确保 Release 存在
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            pc/dist/*.exe
-            pc/dist/*.dmg
-            pc/dist/*.deb
-            pc/dist/*.tar.gz
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "缺少 secrets.RELEASE_TOKEN，无法发到 $RELEASE_REPO"; exit 1
+          fi
+          for i in 1 2 3 4 5; do
+            if gh release view "$TAG" -R "$RELEASE_REPO" >/dev/null 2>&1; then
+              echo "Release $TAG 已存在"; exit 0
+            fi
+            if gh release create "$TAG" -R "$RELEASE_REPO" \
+                 --title "VibeBoard ${TAG#v}" \
+                 --notes-file .github/release-notes.md --latest; then
+              echo "已创建 Release $TAG"; exit 0
+            fi
+            sleep 4
+          done
+          echo "创建 Release 失败"; exit 1
+
+      - name: 上传资产到 VibeBoard-Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          files=(pc/dist/*.exe pc/dist/*.dmg pc/dist/*.deb pc/dist/*.tar.gz)
+          echo "待上传：${files[*]}"
+          gh release upload "$TAG" "${files[@]}" -R "$RELEASE_REPO" --clobber
