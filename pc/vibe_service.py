@@ -107,13 +107,21 @@ def clear_service_file():
 
 
 _MUTEX = None
+_LOCK_FILE = None
 
 
 def acquire_single_instance():
-    """同名互斥体：重复启动时直接退出，避免抢串口。"""
-    global _MUTEX
+    """互斥：重复启动时直接退出，避免抢串口。"""
+    global _MUTEX, _LOCK_FILE
     if sys.platform != "win32":
-        return True
+        # Windows 有命名互斥体，POSIX 上就用文件锁
+        try:
+            import fcntl
+            _LOCK_FILE = open(paths.data_dir() / "service.lock", "w")
+            fcntl.flock(_LOCK_FILE.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except Exception:
+            return False
     try:
         import ctypes
         _MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\VibeBoard.Service")
@@ -145,9 +153,42 @@ def _quote(cmd):
     return " ".join(f'"{c}"' if " " in c else c for c in cmd)
 
 
+def _autostart_file():
+    """非 Windows 的开机自启落点：Linux 用 .desktop，macOS 用 LaunchAgent。"""
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        return os.path.join(home, "Library", "LaunchAgents", "com.vibeboard.service.plist")
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    return os.path.join(base, "autostart", "vibeboard.desktop")
+
+
+def _autostart_body():
+    cmd = service_command()
+    if sys.platform == "darwin":
+        args = "".join(f"        <string>{c}</string>\n" for c in cmd)
+        return ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\">\n<dict>\n"
+                "    <key>Label</key><string>com.vibeboard.service</string>\n"
+                "    <key>ProgramArguments</key>\n    <array>\n"
+                f"{args}    </array>\n"
+                "    <key>RunAtLoad</key><true/>\n"
+                "    <key>KeepAlive</key><false/>\n"
+                "</dict>\n</plist>\n")
+    exec_line = " ".join(f'"{c}"' if " " in c else c for c in cmd)
+    return ("[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=VibeBoard 服务\n"
+            "Comment=AI 状态屏后台服务\n"
+            f"Exec={exec_line}\n"
+            "Terminal=false\n"
+            "X-GNOME-Autostart-enabled=true\n")
+
+
 def autostart_enabled():
     if sys.platform != "win32":
-        return False
+        return os.path.exists(_autostart_file())
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -159,7 +200,21 @@ def autostart_enabled():
 
 def set_autostart(on):
     if sys.platform != "win32":
-        return False
+        path = _autostart_file()
+        try:
+            if on:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(_autostart_body())
+                if sys.platform == "darwin":
+                    os.chmod(path, 0o644)
+            elif os.path.exists(path):
+                os.remove(path)
+            log.info("开机自启 -> %s", "开" if on else "关")
+            return True
+        except OSError as e:
+            log.warning("设置开机自启失败：%s", e)
+            return False
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
@@ -211,6 +266,8 @@ def _spawn(cmd):
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         kwargs["startupinfo"] = si
+    else:
+        kwargs["start_new_session"] = True            # 脱离当前会话，父进程退出也不带走它
     return subprocess.Popen(
         cmd, cwd=str(paths.app_dir()), creationflags=flags,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -639,7 +696,7 @@ class Service:
     def open_log(self):
         p = paths.log_dir() / "service.log"
         try:
-            os.startfile(str(p))
+            paths.open_path(p)
         except Exception:
             log.warning("打开日志失败：%s", p)
 

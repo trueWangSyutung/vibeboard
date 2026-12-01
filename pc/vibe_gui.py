@@ -32,6 +32,8 @@ sys.path.insert(0, str(paths.res_dir()))
 import agent_hub                                        # noqa: E402
 import feed_config                                      # noqa: E402
 import service_client                                   # noqa: E402
+import ui_fonts                                         # noqa: E402
+import ui_kit                                           # noqa: E402
 import vibe_core                                        # noqa: E402
 from ui_kit import (Badge, Card, Divider, FButton, Field, IconButton,  # noqa: E402
                     ScrollArea, Segmented, Select, Switch, Theme, dp,
@@ -48,8 +50,21 @@ APP_VER = "1.6.0"
 
 log = logging.getLogger("vibe.gui")
 
-FONT = "Microsoft YaHei UI"
-FONT_DISPLAY = "Segoe UI Variable Display"
+FONT = ui_fonts.family()
+FONT_DISPLAY = ui_fonts.display()
+
+
+def _apply_fonts(root):
+    """Tk 起来之后再定一次字体。
+
+    模块导入时还没有 root，只能按平台猜；有 root 才能问系统到底装了什么。
+    """
+    global FONT, FONT_DISPLAY, ICONS
+    FONT = ui_fonts.family(root)
+    FONT_DISPLAY = ui_fonts.display(root)
+    ICONS = ui_fonts.icon_font(root)
+    ui_kit.FONT_FAMILY = FONT
+    ui_kit.FONT_LATIN = FONT_DISPLAY
 
 STATUS_TEXT = vibe_core.STATUS_TEXT
 
@@ -71,16 +86,34 @@ def save_json(p, data):
 
 
 def system_dark():
-    if sys.platform != "win32":
-        return False
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+                v, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+                return int(v) == 0
+        except Exception:
+            return False
+    if sys.platform == "darwin":
+        try:
+            import subprocess
+            out = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
+                                 capture_output=True, text=True, timeout=2)
+            return out.returncode == 0 and "dark" in out.stdout.lower()
+        except Exception:
+            return False
+    # Linux：GNOME 的 color-scheme / 旧的 gtk-theme 都试一下
     try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
-            v, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
-            return int(v) == 0
+        import subprocess
+        for args in (["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                     ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"]):
+            out = subprocess.run(args, capture_output=True, text=True, timeout=2)
+            if out.returncode == 0 and "dark" in out.stdout.lower():
+                return True
     except Exception:
-        return False
+        pass
+    return False
 
 
 def set_titlebar_dark(win, dark):
@@ -129,11 +162,11 @@ def ago(ts):
 
 
 def icon_font():
-    # 不依赖 Tk 根窗口：直接看系统字体文件
+    # Windows 有 Segoe 图标字体才用 Fluent 图标；其它平台走通用符号
     if sys.platform == "win32" and os.path.exists(
-            os.path.join(os.environ.get("WINDIR", r"C://Windows"), "Fonts", "SegoeIcons.ttf")):
+            os.path.join(os.environ.get("WINDIR", r"C:\\Windows"), "Fonts", "SegoeIcons.ttf")):
         return "Segoe Fluent Icons"
-    return "Segoe UI Symbol"
+    return ui_fonts.icon_font()
 
 
 # ---------------------------------------------------------------- 屏幕预览
@@ -512,6 +545,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
+        _apply_fonts(self)
         self.cfg = load_json(CFG_FILE, {}) or {}
         self.geometry(self.cfg.get("geometry") or "1200x790")
         self.minsize(dp(1010), dp(700))
@@ -636,6 +670,7 @@ class App(tk.Tk):
             ("album", "\uE91B", "相册"),
             ("settings", "\uE713", "设置"),
         ):
+            glyph = ui_fonts.glyph(glyph)
             item = NavItem(nav, t, glyph, label,
                            lambda k=key: self._switch_page(k), key == self.page)
             item.pack(fill="x", pady=dp(1))
@@ -1688,7 +1723,7 @@ class App(tk.Tk):
         p = self._album_work.get("folder") or ""
         try:
             if p and os.path.isdir(p):
-                os.startfile(p)
+                paths.open_path(p)
             else:
                 self._album_hint("目录还不存在，先选一个", self.theme.critical)
         except Exception:
@@ -1753,7 +1788,7 @@ class App(tk.Tk):
         try:
             d = (self.svc.album or {}).get("cache_dir") or ""
             if d and os.path.isdir(d):
-                os.startfile(d)
+                paths.open_path(d)
             else:
                 self._album_hint("副本目录还没建好，先选一张照片", self.theme.caution)
         except Exception:
@@ -1891,8 +1926,10 @@ class App(tk.Tk):
                                       width=self._al_img.width(),
                                       height=self._al_img.height())
             self.al_photo_badge.set_text("已上屏", t.success)
-            self.al_photo_info.configure(text="%s · 480×294 · 副本已存，推进去约 275KB"
-                                              % (name or "副本"))
+            short = name or "副本"
+            if len(short) > 20:
+                short = short[:19] + "…"
+            self.al_photo_info.configure(text="%s\n480×294 · 副本已存，推进去约 275KB" % short)
             self._al_shown = sig
         except Exception:
             try:
@@ -2015,7 +2052,7 @@ class App(tk.Tk):
 
     def _open_dir(self):
         try:
-            os.startfile(str(HERE))
+            paths.open_path(HERE)
         except Exception:
             pass
 
@@ -2044,7 +2081,7 @@ class App(tk.Tk):
     def _open_logs(self):
         p = paths.log_dir() / "service.log"
         try:
-            os.startfile(str(p))
+            paths.open_path(p)
         except Exception:
             pass
 

@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -275,6 +276,14 @@ class NotifyCenter:
             con.close()
 
     def poll(self):
+        # 通知库是 Windows 独有的，别的系统不去读，直接给一句说明
+        if sys.platform != "win32":
+            if self.ok or not self.error:
+                self.ok = False
+                self.error = "本机通知读取只支持 Windows"
+                self.items = []
+                self.count = 0
+            return self.items
         sig = self._signature()
         if sig == self._sig:
             return self.items

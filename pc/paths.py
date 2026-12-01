@@ -40,12 +40,18 @@ def app_dir():
 
 
 def data_dir():
-    """用户数据目录，保证存在。"""
-    base = os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME")
-    if base:
-        d = Path(base) / APP_NAME
+    """用户数据目录，保证存在。
+
+    各平台按各自习惯放：Windows 在 %APPDATA%，macOS 在
+    ~/Library/Application Support，Linux 在 $XDG_CONFIG_HOME 或 ~/.config。
+    """
+    if sys.platform == "darwin":
+        d = Path.home() / "Library" / "Application Support" / APP_NAME
+    elif sys.platform == "win32":
+        d = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / APP_NAME
     else:
-        d = Path.home() / ("." + APP_NAME.lower())
+        base = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
+        d = Path(base) / APP_NAME
     try:
         d.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -58,6 +64,19 @@ def log_dir():
     d = data_dir() / "logs"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def open_path(p):
+    """用系统默认程序打开文件或目录（跨平台）。"""
+    p = str(p)
+    if sys.platform == "win32":
+        os.startfile(p)                     # noqa: S606  仅 Windows 有
+    elif sys.platform == "darwin":
+        import subprocess
+        subprocess.Popen(["open", p])
+    else:
+        import subprocess
+        subprocess.Popen(["xdg-open", p])
 
 
 def assets_dir():

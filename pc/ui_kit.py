@@ -5,19 +5,27 @@
 只做界面：主题配色、圆角卡片、按钮、开关、分段控件、滚动区、状态徽标。
 """
 
+import sys
 import tkinter as tk
 import tkinter.font as tkfont
 
-FONT_FAMILY = "Microsoft YaHei UI"
-FONT_LATIN = "Segoe UI Variable Display"
+import ui_fonts
+
+FONT_FAMILY = ui_fonts.family()
+FONT_LATIN = ui_fonts.display()
 
 
 def dp(v):
-    """逻辑像素 -> 实际像素（跟随系统缩放）。"""
+    """逻辑像素 -> 实际像素（跟随系统缩放）。
+
+    各平台 Tk 的 scaling 基准不同（mac 视网膜屏是 2.0，Windows 100% 是 1.3333），
+    直接除 1.3333 会让 mac 上的界面整体放大 1.5 倍。
+    """
     try:
         root = tk._default_root
         if root is not None:
-            return max(1, int(round(v * float(root.tk.call("tk", "scaling")) / 1.3333)))
+            return max(1, int(round(v * float(root.tk.call("tk", "scaling"))
+                                     / ui_fonts.DP_BASE)))
     except Exception:
         pass
     return int(v)
@@ -639,13 +647,26 @@ class ScrollArea(tk.Frame):
 
     def _bind_wheel(self, _):
         self.canvas.bind_all("<MouseWheel>", self._wheel)
+        self.canvas.bind_all("<Button-4>", self._wheel)   # Linux 上滚
+        self.canvas.bind_all("<Button-5>", self._wheel)   # Linux 下滚
 
     def _unbind_wheel(self, _):
-        self.canvas.unbind_all("<MouseWheel>")
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.canvas.unbind_all(seq)
 
     def _wheel(self, e):
+        """三种平台的滚轮事件数值规则都不一样，这里统一成「行」。"""
         try:
-            self.canvas.yview_scroll(int(-e.delta / 120), "units")
+            num = getattr(e, "num", None)
+            if num in (4, 5):
+                step = -3 if num == 4 else 3
+            else:
+                d = getattr(e, "delta", 0)
+                if sys.platform == "darwin":
+                    step = -int(d) * 2          # mac 每格只有 ±1
+                else:
+                    step = int(-d / 120) or (-1 if d > 0 else 1)
+            self.canvas.yview_scroll(step, "units")
         except Exception:
             pass
 

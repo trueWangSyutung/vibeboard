@@ -1,0 +1,77 @@
+name: build
+
+# 打包只能在各自的系统上做（PyInstaller 不支持交叉编译），
+# 所以这里放三台机器并行：Windows 出 exe，macOS 出 dmg，Linux 出 deb。
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["pc/**", ".github/workflows/build.yml"]
+
+jobs:
+  dist:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: ubuntu-22.04
+            name: linux-x64
+          - os: macos-14
+            name: macos-arm64
+          - os: macos-13
+            name: macos-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      # Linux 用系统 Python：只有它带 tkinter，setup-python 的构建里不一定有
+      - name: 准备 Python（Linux）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk python3-venv
+          python3 -m venv .venv --system-site-packages
+          echo "$PWD/.venv/bin" >> $GITHUB_PATH
+
+      - name: 准备 Python（Windows / macOS）
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 装依赖
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pillow pyserial pyinstaller
+          if [ "$RUNNER_OS" = "Windows" ]; then python -m pip install pystray; fi
+          python -c "import tkinter; print('tkinter ok', tkinter.TkVersion)"
+
+      - name: 打包
+        shell: bash
+        working-directory: pc
+        run: python tools/build_dist.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VibeBoard-${{ matrix.name }}
+          path: |
+            pc/dist/*.exe
+            pc/dist/*.dmg
+            pc/dist/*.deb
+            pc/dist/*.tar.gz
+          if-no-files-found: error
+
+      - name: 附到 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            pc/dist/*.exe
+            pc/dist/*.dmg
+            pc/dist/*.deb
+            pc/dist/*.tar.gz

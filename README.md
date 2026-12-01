@@ -58,7 +58,8 @@
   照片在电脑上裁成 480×294、压成 16 位色，**副本存在 `%APPDATA%\VibeBoard\album`**，
   预览和小屏都读这份副本（原图动辄 4000×3000，每次现解会把界面卡住）
 - 面板里可远程让小屏翻到任意一页，也可就地推固件升级
-- 单文件 exe，自带 Python 运行时，目标机器不用装任何环境
+- 单文件可执行程序，自带 Python 运行时，目标机器不用装任何环境
+  （Windows `exe` / macOS `dmg` / Linux `deb`，见 [跨平台构建](docs/跨平台构建.md)）
 
 ---
 
@@ -73,6 +74,16 @@
 3. 在任意 AI 工具里开始对话，屏幕上自动出现卡片。
 
 想让它在开机后自己跑起来：`VibeBoard.exe --install`，或在「设置 · 后台服务」打开「开机自动启动」。
+
+**macOS / Linux** 的用户拿到的不是 exe：
+
+- macOS：`.dmg` 里拖出 `VibeBoard.app`。没有开发者签名，**第一次要右键 → 打开**；
+  若提示「已损坏」，执行 `xattr -dr com.apple.quarantine /Applications/VibeBoard.app`。
+- Linux：`sudo dpkg -i vibeboard_1.6.0_amd64.deb`，然后 `vibeboard`；
+  串口要先 `sudo usermod -aG dialout $USER` 再重新登录，否则连不上小屏。
+- 两个平台上**读不到系统通知**（那是 Windows 独有的库），会话卡片、天气、新闻、相册都正常。
+
+打这两个包的方式见 [docs/跨平台构建.md](docs/跨平台构建.md)。
 
 ### 方式二：从源码运行（开发）
 
@@ -318,13 +329,25 @@ vibeboard/
 
 ## 重新打包
 
-```bat
+三个平台共用一个入口：
+
+```bash
 cd pc
-build.cmd
+./build.sh                  # macOS / Linux：自动建 venv、装依赖、出本机安装包
 ```
 
-PyInstaller 参数见 `build.cmd`：`--onefile --windowed`，带 `assets`、图标、`pystray._win32`、`serial.tools.list_ports`。
-产物 `dist\VibeBoard.exe`，自带解释器与 tkinter / Pillow / pyserial / pystray。
+```bat
+cd pc
+py -3 tools\build_dist.py   :: Windows：出 dist\VibeBoard-<版本>-win-x64.exe
+```
+
+`build.cmd` 是旧的 Windows 快捷方式，内容等价。
+
+- macOS 出 `.app` + `.dmg`（`hdiutil`），Linux 出 `.deb`（`dpkg-deb`）+ `.tar.gz`。
+  **PyInstaller 不能交叉编译**，在哪个系统跑就只出那个系统的包。
+- 推一个 `v*` tag，GitHub Actions 会在四台机器上并行出全部包并挂到 Release：
+  `windows-latest` / `macos-14`(arm64) / `macos-13`(x64) / `ubuntu-22.04`。
+- 细节（签名、串口权限、平台差异表）见 [docs/跨平台构建.md](docs/跨平台构建.md)。
 
 ---
 
@@ -347,6 +370,8 @@ PyInstaller 参数见 `build.cmd`：`--onefile --windowed`，带 `assets`、图�
   触摸不通不影响状态显示与自动告警。
 - **额度 `quota`**：协议已预留，界面暂未展示。
 - 面板镜像按 1 秒刷新，设备实际刷新约 200 ms 一次，拖窗口时会有轻微延迟。
+- **macOS / Linux**：本机通知读取不可用（Windows 独有的通知库）；托盘图标在部分 Linux 桌面上
+  需要 AppIndicator 才会出现，不出现不影响使用——面板照常能开，后台服务照常跑。
 
 ## 许可
 
