@@ -106,6 +106,26 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           shopt -s nullglob
-          files=(pc/dist/*.exe pc/dist/*.dmg pc/dist/*.deb pc/dist/*.tar.gz)
-          echo "待上传：${files[*]}"
-          gh release upload "$TAG" "${files[@]}" -R "$RELEASE_REPO" --clobber
+          # 只传带版本号的那份，裸 VibeBoard(.exe) 是 PyInstaller 的中间产物
+          files=()
+          for f in pc/dist/VibeBoard-*-win-*.exe pc/dist/VibeBoard-*-macos-*.dmg \
+                   pc/dist/vibeboard_*.deb pc/dist/VibeBoard-*-linux-*.tar.gz; do
+            files+=("$f")
+          done
+          echo "待上传 ${#files[@]} 个：${files[*]}"
+          [ ${#files[@]} -gt 0 ] || { echo "没有可上传的产物"; exit 1; }
+
+          # 四台机器同时传大文件，GitHub 会偶发 502 / 422，逐个重试
+          fail=0
+          for f in "${files[@]}"; do
+            ok=0
+            for n in 1 2 3 4; do
+              if gh release upload "$TAG" "$f" -R "$RELEASE_REPO" --clobber; then
+                echo "已上传 $(basename "$f")"; ok=1; break
+              fi
+              echo "第 $n 次上传 $(basename "$f") 失败，等 $((n * 5)) 秒重试"
+              sleep $((n * 5))
+            done
+            [ "$ok" = 1 ] || fail=1
+          done
+          exit $fail
