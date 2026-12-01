@@ -80,9 +80,28 @@ struct VibeNewsDetail {
     int64_t     ts = 0;
 };
 
+// 二进制帧头：kind = photo.begin / ota.begin，后面紧跟 len 字节原始数据
+struct VibeBlob {
+    bool        valid = false;
+    std::string kind;
+    int         w = 0;
+    int         h = 0;
+    uint32_t    len = 0;
+    uint32_t    crc = 0;
+};
+
 // 解析一条 JSON Lines 报文；成功时写入 out 并返回 true
 bool vibe_parse_snapshot(const char *json, size_t len, VibeSnapshot *out);
 bool vibe_parse_detail(const char *json, size_t len, VibeNewsDetail *out);
+bool vibe_parse_blob(const char *json, size_t len, VibeBlob *out);
+
+// PC → 设备的指令：{"kind":"page.set","p":1} / {"kind":"photo.clear"} / {"kind":"reboot"}
+struct VibeCmd {
+    bool        valid = false;
+    std::string kind;
+    int         p = 0;
+};
+bool vibe_parse_cmd(const char *json, size_t len, VibeCmd *out);
 
 VibeStatus  vibe_status_from_str(const char *s);
 const char *vibe_status_id(VibeStatus s);       // idle / working / ...

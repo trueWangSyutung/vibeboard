@@ -51,6 +51,7 @@ class LinkProxy:
         self.state = "off"
         self.error = ""
         self.frames = 0
+        self.page = 0
         self.link = _Port()
 
     def update(self, d):
@@ -59,6 +60,7 @@ class LinkProxy:
         self.state = d.get("state") or "off"
         self.error = d.get("error") or ""
         self.frames = int(d.get("frames") or 0)
+        self.page = int(d.get("page") or 0)
         self.link.port = d.get("port")
 
     def stop(self):
@@ -83,6 +85,12 @@ class ServiceClient:
         self.agents = []
         self.info = {}
         self.notifications = {"ok": False, "count": 0, "unread": 0, "items": []}
+        self.feeds = {"news": 0, "news_ok": False, "weather": {}, "cfg": None,
+                      "items": [], "error": "", "sources": {}}
+        self.album = {"on": False, "folder": "", "count": 0, "interval": 30,
+                      "order": "next", "last": "", "ok": False, "error": ""}
+        self.device = {"sn": "", "fw": "", "slot": "", "page": 0, "photo": "",
+                       "ota": 0, "ota_msg": ""}
         self.link = LinkProxy()
         self.last_error = ""
         self.started = time.time()
@@ -171,6 +179,15 @@ class ServiceClient:
         n = d.get("notifications")
         if isinstance(n, dict):
             self.notifications = n
+        f = d.get("feeds")
+        if isinstance(f, dict):
+            self.feeds = f
+        a = d.get("album")
+        if isinstance(a, dict):
+            self.album = a
+        dv = d.get("device")
+        if isinstance(dv, dict):
+            self.device = dv
         self.info = d.get("service") or {}
         self.agents = [AgentInfo(x) for x in (d.get("registry") or [])
                        if isinstance(x, dict)]
@@ -303,3 +320,112 @@ class ServiceClient:
                     encoding="utf-8", errors="replace")
             except OSError:
                 return ""
+
+    # -- 资讯与天气 ----------------------------------------------------
+    def feeds_config(self):
+        """配置模板 + 抓取状态；服务没起来就用本地文件兜底。"""
+        try:
+            d = self._http("GET", "/api/feeds/config", timeout=2.0)
+            if d.get("ok"):
+                return d.get("config") or {}, d.get("state") or {}
+        except Exception:
+            pass
+        try:
+            import feed_config
+            return feed_config.load(), {}
+        except Exception:
+            return {}, {}
+
+    def save_feeds(self, cfg):
+        try:
+            d = self._http("POST", "/api/feeds/config", {"config": cfg}, timeout=4.0)
+            if d.get("ok"):
+                if isinstance(d.get("state"), dict):
+                    self.feeds = d["state"]
+                return d.get("config") or cfg
+        except Exception as e:
+            self.last_error = str(e)
+            try:                     # 服务不在，也把文件写下来，下次启动生效
+                import feed_config
+                return feed_config.save(cfg)
+            except Exception:
+                pass
+        return None
+
+    def refresh_feeds(self):
+        try:
+            self._http("POST", "/api/feeds/refresh", {}, timeout=2.0)
+            return True
+        except Exception:
+            return False
+
+    # -- 相册 / 固件 ----------------------------------------------------
+    def album_config(self):
+        try:
+            d = self._http("GET", "/api/album/config", timeout=2.0)
+            if d.get("ok"):
+                return d.get("config") or {}, d.get("state") or {}
+        except Exception:
+            pass
+        try:
+            import feed_config
+            return feed_config.load().get("album") or {}, {}
+        except Exception:
+            return {}, {}
+
+    def save_album(self, cfg):
+        try:
+            d = self._http("POST", "/api/album/config", {"config": cfg}, timeout=4.0)
+            if d.get("ok"):
+                if isinstance(d.get("state"), dict):
+                    self.album = dict(d["state"], on=(d.get("config") or {}).get("on"))
+                return d.get("config") or cfg
+        except Exception as e:
+            self.last_error = str(e)
+        return None
+
+    def push_photo(self, path=None):
+        try:
+            d = self._http("POST", "/api/album/push", {"path": path or ""}, timeout=4.0)
+            return bool(d.get("ok"))
+        except Exception as e:
+            self.last_error = str(e)
+            return False
+
+    def device_page(self, page):
+        try:
+            return bool(self._http("POST", "/api/device/page", {"p": int(page)},
+                                   timeout=2.0).get("ok"))
+        except Exception:
+            return False
+
+    def clear_device_photo(self):
+        try:
+            return bool(self._http("POST", "/api/device/photo/clear", {},
+                                   timeout=2.0).get("ok"))
+        except Exception:
+            return False
+
+    def ota_info(self):
+        try:
+            return self._http("GET", "/api/ota/info", timeout=2.0)
+        except Exception:
+            return {}
+
+    def push_firmware(self, path=None):
+        try:
+            d = self._http("POST", "/api/ota/push", {"path": path or ""}, timeout=5.0)
+            return bool(d.get("ok"))
+        except Exception as e:
+            self.last_error = str(e)
+            return False
+
+    def test_feed(self, url):
+        try:
+            return self._http("POST", "/api/feeds/test", {"url": url}, timeout=14.0)
+        except Exception:
+            try:
+                import feeds
+                return feeds.test_source(url)
+            except Exception as e:
+                return {"ok": False, "error": str(e)[:120]}

@@ -475,6 +475,13 @@ class SerialLink:
         elif self.fd is not None:
             os.write(self.fd, data)
 
+    def write_stream(self, data):
+        """连发大量数据时用：不逐块 flush，交给驱动缓冲（照片 / 固件）"""
+        if self.ser:
+            self.ser.write(data)
+        elif self.fd is not None:
+            os.write(self.fd, data)
+
     def close(self):
         try:
             if self.ser:
@@ -565,6 +572,7 @@ class DeviceLink(threading.Thread):
         self.frames = 0
         self._last_retry = 0.0
         self.on_log = None          # 设备日志回调 (text)
+        self.blob_busy = threading.Event()   # 大块传输期间暂停周期快照
 
     def run(self):
         while not self._stop.is_set():
@@ -576,6 +584,10 @@ class DeviceLink(threading.Thread):
                     self._last_retry = time.time()
                     self.link.close()
                     self.link.open()
+
+                if self.blob_busy.is_set():
+                    self._stop.wait(0.05)
+                    continue
 
                 data = None
                 if self.frame_builder:
@@ -608,6 +620,47 @@ class DeviceLink(threading.Thread):
         with self._write_lock:
             self.link.write(data)
         return True
+
+    def send_blob(self, header, data, footer=None, chunk=2048, pace=0.002,
+                  on_progress=None):
+        """连续流：一行 JSON 头 + 定长裸数据 +（可选）一行 JSON 尾。
+
+        整个过程独占写锁并挂起周期快照，否则 1 秒一帧的状态包会插进二进制流里，
+        设备那边就会把 JSON 当成像素写进去。
+        """
+        import zlib
+        body = memoryview(data)
+        head = dict(header)
+        head.setdefault("v", PROTOCOL_VERSION)
+        head["len"] = len(body)
+        head["crc"] = zlib.crc32(data) & 0xFFFFFFFF
+        ok = False
+        self.blob_busy.set()
+        try:
+            with self._write_lock:
+                self.link.write((json.dumps(head, ensure_ascii=False,
+                                            separators=(",", ":")) + "\n").encode("utf-8"))
+                total = max(1, len(body))
+                for i in range(0, len(body), chunk):
+                    self.link.write_stream(body[i:i + chunk])
+                    if pace:
+                        time.sleep(pace)
+                    if on_progress and (i // chunk) % 16 == 0:
+                        try:
+                            on_progress(min(99, int(i * 100 / total)))
+                        except Exception:
+                            pass
+                self.link.write_stream(b"")
+                if footer is not None:
+                    self.link.write((json.dumps(footer, ensure_ascii=False,
+                                                separators=(",", ":")) + "\n").encode("utf-8"))
+            ok = True
+        except Exception as e:
+            self.error = str(e)
+            log.warning("大块传输失败：%s", e)
+        finally:
+            self.blob_busy.clear()
+        return ok
 
     def send_json(self, obj):
         try:

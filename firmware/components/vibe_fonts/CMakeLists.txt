@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "vf_12.c" "vf_16.c" "vf_24.c"
+    SRCS "vf_12.c" "vf_16.c" "vf_24.c" "vf_96.c"
     INCLUDE_DIRS "."
     REQUIRES "lvgl"
 )

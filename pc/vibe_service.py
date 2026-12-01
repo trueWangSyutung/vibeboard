@@ -10,6 +10,10 @@
     GET  /api/state      状态 + 注册表 + 链路信息
     GET  /api/notifications  最近通知（?limit=30）
     GET  /api/logs       最近日志（排查用）
+    GET  /api/feeds/config   资讯与天气的配置 + 抓取状态
+    POST /api/feeds/config   保存资讯与天气配置（{"news":..,"weather":..}）
+    POST /api/feeds/test     测试一个 RSS 地址 {"url":..}
+    POST /api/feeds/refresh  立即重新抓取
     POST /api/agents           {"platform","name","path"}   添加
     POST /api/agents/update    {"id","enabled"}            开关
     POST /api/agents/remove    {"id"}                      删除
@@ -34,12 +38,14 @@ from logging.handlers import RotatingFileHandler
 
 import paths
 import agent_hub
+import album
+import feed_config
 import feeds
 import notify_center
 import vibe_core
 
-SERVICE_VERSION = "1.4.0"
-FW_VERSION = "1.4.0"
+SERVICE_VERSION = "1.6.0"
+FW_VERSION = "1.6.0"
 DEFAULT_PORT = 8788
 PORT_SPAN = 12
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -254,11 +260,17 @@ class Service:
         self.link.on_command = self._on_device_command
         self.link.frame_builder = self._device_frame
         self.feeds = feeds.default()
+        self.album = album.Album()
         self.notify = notify_center.default()
         self.port = None
         self.server = None
         self.tray = None
         self._registry = []
+        self.device_page = 0
+        self.device = {"sn": "", "fw": "", "slot": "", "page": 0, "photo": "",
+                       "photo_key": "", "photo_png": "", "ota": 0, "ota_msg": ""}
+        self._album_last = 0.0
+        self._ota_busy = False
         self._stop = threading.Event()
         self._autostart_cache = (0.0, False)
 
@@ -280,6 +292,7 @@ class Service:
         except Exception:
             pass
         threading.Thread(target=self._registry_loop, name="registry", daemon=True).start()
+        threading.Thread(target=self._album_loop, name="album", daemon=True).start()
         log.info("服务已启动 pid=%s 数据目录=%s", os.getpid(), paths.data_dir())
 
     def stop(self):
@@ -357,9 +370,12 @@ class Service:
                 "state": self.link.state, "error": self.link.error,
                 "frames": self.link.frames,
                 "port": getattr(self.link.link, "port", None),
+                "page": self.device_page,
             },
             "notifications": self.notify.state(limit=12),
             "feeds": self.feeds.state(),
+            "album": dict(self.album.state(), last_push=self._album_last),
+            "device": dict(self.device),
             "fw": FW_VERSION,
             "registry": self._registry,
             "service": {
@@ -424,13 +440,39 @@ class Service:
         """设备上行的操作：读通知、刷新资讯、打开新闻详情、消警回执。"""
         ev = cmd.get("ev") or cmd.get("event")
         if ev == "ready":
-            log.info("设备就绪 fw=%s", cmd.get("fw"))
+            info = {"fw": str(cmd.get("fw") or ""), "sn": str(cmd.get("sn") or ""),
+                    "slot": str(cmd.get("slot") or "")}
+            if any(self.device.get(k) != v for k, v in info.items()):
+                self.device.update(info)
+                log.info("设备就绪 fw=%s sn=%s 分区=%s", info["fw"], info["sn"],
+                         info["slot"])
+            return
+        if ev == "ota":
+            try:
+                self.device["ota"] = int(cmd.get("p") or 0)
+            except (TypeError, ValueError):
+                pass
+            log.info("设备升级进度 %s%%", self.device["ota"])
             return
         if ev == "bright":
             log.info("设备亮度 %s%%", cmd.get("v"))
             return
         if ev == "ack":
-            log.info("设备消警 %s", cmd.get("id"))
+            what = str(cmd.get("id") or "")
+            if what in ("photo.ok", "photo.bad", "ota.ok", "ota.bad", "bad.timeout"):
+                self.device["ota_msg"] = what
+                log.info("设备回执 %s %s", what, cmd.get("msg") or "")
+                if what == "ota.ok":
+                    self.device["ota"] = 100
+            else:
+                log.info("设备消警 %s", what)
+            return
+        if ev == "page":
+            try:
+                self.device_page = max(0, min(4, int(cmd.get("p") or 0)))
+            except (TypeError, ValueError):
+                self.device_page = 0
+            log.info("设备切到页面 %s", self.device_page)
             return
         if ev != "cmd":
             log.debug("未知设备消息 %s", cmd)
@@ -459,12 +501,123 @@ class Service:
         elif kind == "page":
             log.info("设备切到页面 %s", cmd.get("p"))
 
+    # -- 相册 / 固件 ----------------------------------------------------
+    def _album_loop(self):
+        while not self._stop.is_set():
+            self._stop.wait(10)
+            try:
+                cfg = self.album.config()
+                if not cfg.get("on"):
+                    continue
+                if self.link.state != "connected" or self.link.blob_busy.is_set():
+                    continue
+                interval = max(2, int(cfg.get("interval") or 30)) * 60
+                if time.time() - self._album_last < interval:
+                    continue
+                r = self.push_photo()
+                if not r.get("ok"):
+                    log.info("相册没推成功：%s", r.get("error"))
+            except Exception:
+                log.warning("相册轮播异常", exc_info=True)
+
+    def push_photo(self, path=None):
+        """把一张照片裁成 480×294、压成 RGB565 推给设备（约 275KB，半秒左右）。
+
+        裁好的副本会存在应用目录里（%APPDATA%\\VibeBoard\\album），
+        界面预览和小屏显示都读这份副本，切图不再重新解原图。
+        """
+        if self.link.state != "connected":
+            return {"ok": False, "error": "设备还没连上"}
+        target = self.album.next_path(path)
+        if not target:
+            return {"ok": False, "error": "相册目录里没有可用的图片"}
+        try:
+            w, h, data = self.album.frame(target)
+        except Exception as e:
+            return {"ok": False, "error": "这张图读不出来：%s" % e}
+        copy = self.album.showing()
+        ok = self.link.send_blob({"kind": "photo.begin", "w": w, "h": h},
+                                 data, {"kind": "photo.end"}, chunk=4096, pace=0.001)
+        if ok:
+            self.album.mark(target.name)
+            self.device["photo"] = target.name
+            self.device["photo_key"] = copy.get("key") or ""
+            self.device["photo_png"] = copy.get("png") or ""
+            self._album_last = time.time()
+        log.info("推送照片 %s（%dx%d · %dKB · 副本 %s）%s", target.name, w, h,
+                 len(data) // 1024, copy.get("key") or "—",
+                 "已发出" if ok else "失败")
+        return {"ok": bool(ok), "name": target.name, "bytes": len(data), "w": w,
+                "h": h, "key": copy.get("key") or "", "png": copy.get("png") or ""}
+
+    def default_firmware(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (os.path.join(here, "vibeboard.bin"),
+                     os.path.join(os.path.dirname(here), "firmware", "build", "vibeboard.bin")):
+            if os.path.isfile(cand):
+                return cand
+        return ""
+
+    def push_firmware(self, path=None):
+        """串口 OTA：把 .bin 写进另一个 OTA 槽，设备自己切分区重启。"""
+        if self._ota_busy:
+            return {"ok": False, "error": "上一条升级还在进行"}
+        if self.link.state != "connected":
+            return {"ok": False, "error": "设备还没连上"}
+        target = path or self.default_firmware()
+        if not target or not os.path.isfile(target):
+            return {"ok": False, "error": "找不到固件文件，请在面板里选一个 .bin"}
+        try:
+            with open(target, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            return {"ok": False, "error": "读固件失败：%s" % e}
+        if len(data) < 64 * 1024:
+            return {"ok": False, "error": "这个文件不像固件（太小）"}
+        self._ota_busy = True
+        self.device["ota"] = 0
+        self.device["ota_msg"] = ""
+
+        def progress(pct):
+            self.device["ota"] = pct
+
+        try:
+            log.info("开始推送固件 %s（%.1fMB）", os.path.basename(target),
+                     len(data) / 1048576.0)
+            ok = self.link.send_blob({"kind": "ota.begin"}, data,
+                                     {"kind": "ota.end"}, chunk=4096, pace=0.001,
+                                     on_progress=progress)
+        finally:
+            self._ota_busy = False
+        log.info("固件传输%s（%s）", "完成" if ok else "中断", target)
+        return {"ok": bool(ok), "path": target, "bytes": len(data)}
+
+    def set_device_page(self, page):
+        try:
+            page = max(0, min(4, int(page)))
+        except (TypeError, ValueError):
+            return False
+        return self.link.send_json({"v": 2, "kind": "page.set", "p": page})
+
+    def clear_device_photo(self):
+        return self.link.send_json({"v": 2, "kind": "photo.clear"})
+
     def _refresh_feeds(self):
         try:
             self.feeds.refresh_news()
             self.feeds.refresh_weather()
         except Exception:
             log.warning("手动刷新资讯失败", exc_info=True)
+
+    def save_feeds(self, cfg):
+        """界面改完配置：落地并立即生效（下一次抓取就按新的来）。"""
+        try:
+            clean = self.feeds.apply(cfg)
+            log.info("资讯与天气配置已更新 · %s", feed_config.summary(clean))
+            return clean
+        except Exception:
+            log.warning("保存资讯配置失败", exc_info=True)
+            return self.feeds.config()
 
     def _on_notification(self, item):
         log.info("新通知 %s · %s", item.get("app"), item.get("title"))
@@ -561,6 +714,23 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 n = 120
             return self._send({"ok": True, "text": tail_log(n)})
+        if path == "/api/feeds/config":
+            return self._send({"ok": True, "config": self.svc.feeds.config(),
+                               "state": self.svc.feeds.state()})
+        if path == "/api/album/config":
+            return self._send({"ok": True, "config": self.svc.album.config(),
+                               "state": self.svc.album.state()})
+        if path == "/api/album/state":
+            return self._send({"ok": True, "state": self.svc.album.state(),
+                               "device": self.svc.device})
+        if path == "/api/ota/info":
+            p = self.svc.default_firmware()
+            return self._send({"ok": True, "path": p,
+                               "size": os.path.getsize(p) if p else 0,
+                               "running": self.svc.device.get("fw") or "",
+                               "slot": self.svc.device.get("slot") or "",
+                               "ota": self.svc.device.get("ota") or 0,
+                               "msg": self.svc.device.get("ota_msg") or ""})
         return self._send({"ok": False, "error": "not_found"}, 404)
 
     def do_POST(self):
@@ -611,6 +781,49 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=self.svc._refresh_feeds, name="feeds-refresh",
                                  daemon=True).start()
                 return self._send({"ok": True})
+
+            if path == "/api/feeds/config":
+                cfg = self.svc.save_feeds(d.get("config") if "config" in d else d)
+                threading.Thread(target=self.svc._refresh_feeds, name="feeds-refresh",
+                                 daemon=True).start()
+                return self._send({"ok": True, "config": cfg,
+                                   "state": self.svc.feeds.state()})
+
+            if path == "/api/feeds/refresh":
+                threading.Thread(target=self.svc._refresh_feeds, name="feeds-refresh",
+                                 daemon=True).start()
+                return self._send({"ok": True})
+
+            if path == "/api/album/config":
+                cfg = self.svc.album.apply(d.get("config") if "config" in d else d)
+                log.info("相册配置已更新 · 目录 %s · 每 %d 分钟", cfg.get("folder") or "未选",
+                         cfg.get("interval") or 0)
+                return self._send({"ok": True, "config": cfg,
+                                   "state": self.svc.album.state()})
+
+            if path == "/api/album/push":
+                def run():
+                    r = self.svc.push_photo(d.get("path") or None)
+                    if not r.get("ok"):
+                        log.info("手动推图失败：%s", r.get("error"))
+                threading.Thread(target=run, name="album-push", daemon=True).start()
+                return self._send({"ok": True, "queued": True})
+
+            if path == "/api/ota/push":
+                def run_ota():
+                    self.svc.push_firmware(d.get("path") or None)
+                threading.Thread(target=run_ota, name="ota-push", daemon=True).start()
+                return self._send({"ok": True, "queued": True})
+
+            if path == "/api/device/page":
+                ok = self.svc.set_device_page(d.get("p"))
+                return self._send({"ok": bool(ok), "p": d.get("p")})
+
+            if path == "/api/device/photo/clear":
+                return self._send({"ok": bool(self.svc.clear_device_photo())})
+
+            if path == "/api/feeds/test":
+                return self._send(feeds.test_source(str(d.get("url") or "")))
 
             if path == "/api/reconnect":
                 self.svc.reconnect()

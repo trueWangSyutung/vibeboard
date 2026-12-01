@@ -2,9 +2,12 @@
 # -*- coding: utf-8 -*-
 """资讯与天气。
 
-屏幕上的「新闻」「时钟」两页需要的外部数据都在这里取：RSS 标题列表、
-正文摘要、以及本地天气。只用标准库（urllib + ElementTree），失败就静默
-降级——网络不通时设备只是没有新闻，不影响状态推送。
+屏幕上的「资讯」「时钟」两页需要的外部数据都在这里取：RSS 标题列表、
+正文摘要、以及本地天气。源清单、刷新频率、城市坐标来自 feed_config
+（%APPDATA%\\VibeBoard\\feeds.json），界面上改完立刻生效。
+
+只用标准库（urllib + ElementTree），失败就静默降级——网络不通时设备
+只是没有新闻，不影响状态推送。
 """
 
 import html
@@ -17,15 +20,12 @@ import urllib.request
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
+import feed_config
+
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) VibeBoard/1.4"
 
-# 源 / 分类；顺序即优先级，同一标题只留最先出现的那条
-FEEDS = [
-    ("IT之家", "https://www.ithome.com/rss/", "科技"),
-    ("少数派", "https://sspai.com/feed", "数字生活"),
-    ("开源中国", "https://www.oschina.net/news/rss", "开源"),
-    ("Hackaday", "https://hackaday.com/feed/", "硬件"),
-]
+# 兼容旧代码：默认源的三元组列表
+FEEDS = [(s["name"], s["url"], s["cat"]) for s in feed_config.DEFAULT_SOURCES]
 
 WEATHER_TEXT = {
     0: "晴", 1: "晴间多云", 2: "多云", 3: "阴",
@@ -42,9 +42,9 @@ WEATHER_TEXT = {
 
 WIND_DIR = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
 
-NEWS_LIMIT = 10          # 快照里带的条数
+NEWS_LIMIT = 10          # 快照里带的条数（设备一页 10 行）
+KEEP_NEWS = 24           # 内存里留多少条，够详情页回查
 DETAIL_BYTES = 2600      # 正文上限（UTF-8 字节），保证整行不超 4KB
-MAX_AGE = 3 * 86400      # 超过三天的旧闻直接丢掉
 
 DEFAULT_CITY = {"name": "北京", "lat": 39.9042, "lon": 116.4074}
 
@@ -106,11 +106,9 @@ def _text(node, *names):
 
 def _when(node):
     raw = _text(node, "pubDate", "{http://purl.org/dc/elements/1.1/}date")
-    for parse in (parsedate_to_datetime,):
-        if not raw:
-            break
+    if raw:
         try:
-            return int(parse(raw).timestamp())
+            return int(parsedate_to_datetime(raw).timestamp())
         except Exception:
             pass
     raw = raw or _text(node, "{http://www.w3.org/2005/Atom}updated",
@@ -129,7 +127,7 @@ def _short(text, limit):
     return text[:limit]
 
 
-def _parse_rss(source, cat, raw):
+def _parse_rss(source, cat, raw, max_age):
     import xml.etree.ElementTree as ET
 
     out = []
@@ -154,7 +152,7 @@ def _parse_rss(source, cat, raw):
                             "{http://purl.org/rss/1.0/modules/content/}encoded",
                             "{http://www.w3.org/2005/Atom}content"))
         ts = _when(it)
-        if now - ts > MAX_AGE:
+        if max_age and now - ts > max_age:
             continue
         out.append({"source": source, "cat": cat, "title": _short(title, 90),
                     "link": link, "body": body, "ts": ts})
@@ -166,53 +164,71 @@ def _parse_rss(source, cat, raw):
 class Feeds:
     """新闻 + 天气。后台线程定时刷新，对外只读。"""
 
-    def __init__(self, news_interval=600, weather_interval=900):
+    def __init__(self, cfg=None):
+        self.cfg = feed_config.normalize(cfg) if cfg else feed_config.load()
         self.news = []           # [{id,title,cat,source,ts,link,body}]
         self.weather = {}        # {temp,desc,city,wind,hum,at}
         self.error = ""
         self.news_ok = False
         self.weather_ok = False
         self.at = 0.0
-        self._news_interval = news_interval
-        self._weather_interval = weather_interval
+        self.weather_at = 0.0
+        self.sources = {}        # {url: {name,ok,n,err,at}}
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
         self._next_id = 1
-        self._place = self._load_place()
+        self._place = self._place_of(self.cfg)
 
     # -- 配置 ----------------------------------------------------------
-    def _load_place(self):
-        place = dict(DEFAULT_CITY)
-        try:
-            import paths
-            cfg = paths.data_dir() / "app.json"
-        except Exception:
-            cfg = Path.home() / ".vibeboard" / "app.json"
-        try:
-            data = json.loads(cfg.read_text(encoding="utf-8"))
-            w = data.get("weather") or {}
-            if w.get("city"):
-                place["name"] = str(w["city"])[:12]
-            if isinstance(w.get("lat"), (int, float)):
-                place["lat"] = float(w["lat"])
-            if isinstance(w.get("lon"), (int, float)):
-                place["lon"] = float(w["lon"])
-        except Exception:
-            pass
-        return place
+    @staticmethod
+    def _place_of(cfg):
+        w = cfg.get("weather") or {}
+        return {"name": w.get("city") or DEFAULT_CITY["name"],
+                "lat": float(w.get("lat", DEFAULT_CITY["lat"])),
+                "lon": float(w.get("lon", DEFAULT_CITY["lon"]))}
+
+    def config(self):
+        with self._lock:
+            return json.loads(json.dumps(self.cfg, ensure_ascii=False))
+
+    def apply(self, cfg, persist=True):
+        """界面保存后调用：洗一遍、落地、立刻按新配置抓一次。"""
+        clean = feed_config.normalize(cfg)
+        if persist:
+            clean = feed_config.save(clean)
+        with self._lock:
+            self.cfg = clean
+            self._place = self._place_of(clean)
+        return clean
+
+    def _sources(self):
+        with self._lock:
+            return [dict(s) for s in self.cfg["news"]["sources"] if s.get("on")]
 
     # -- 抓取 ----------------------------------------------------------
     def refresh_news(self):
+        cfg = self.config()
+        if not cfg["news"]["on"]:
+            return False
+        max_age = int(cfg["news"]["keep_hours"]) * 3600
         merged = []
         seen = set()
         errors = []
-        for source, url, cat in FEEDS:
+        stats = {}
+        for src in cfg["news"]["sources"]:
+            if not src.get("on"):
+                continue
+            name, url, cat = src["name"], src["url"], src["cat"]
             try:
                 raw = _fetch(url)
-                rows = _parse_rss(source, cat, raw)
+                rows = _parse_rss(name, cat, raw, max_age)
+                stats[url] = {"name": name, "ok": True, "n": len(rows),
+                              "err": "", "at": int(time.time())}
             except Exception as e:
-                errors.append("%s: %s" % (source, e))
+                stats[url] = {"name": name, "ok": False, "n": 0,
+                              "err": str(e)[:90], "at": int(time.time())}
+                errors.append("%s: %s" % (name, e))
                 continue
             for row in rows:
                 key = row["title"][:24]
@@ -222,10 +238,11 @@ class Feeds:
                 merged.append(row)
         if not merged:
             with self._lock:
+                self.sources.update(stats)
                 self.error = "；".join(errors)[:200] or "没有可用资讯"
             return False
         merged.sort(key=lambda r: r["ts"], reverse=True)
-        merged = merged[:24]
+        merged = merged[:KEEP_NEWS]
 
         with self._lock:
             by_title = {n["title"]: n["id"] for n in self.news}
@@ -236,11 +253,15 @@ class Feeds:
             self.news = merged
             self.news_ok = True
             self.at = time.time()
+            self.sources.update(stats)
             self.error = "" if not errors else "；".join(errors)[:200]
         return True
 
     def refresh_weather(self):
-        place = self._place
+        cfg = self.config()
+        if not cfg["weather"]["on"]:
+            return False
+        place = self._place_of(cfg)
         url = ("https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
                "&current=temperature_2m,relative_humidity_2m,weather_code,"
                "wind_speed_10m,wind_direction_10m&timezone=Asia%%2FShanghai"
@@ -261,6 +282,7 @@ class Feeds:
         if level:
             wind += " %d 级" % level
         with self._lock:
+            self._place = place
             self.weather = {
                 "temp": int(round(float(cur.get("temperature_2m") or 0))),
                 "desc": WEATHER_TEXT.get(code, "未知"),
@@ -270,11 +292,14 @@ class Feeds:
                 "at": int(time.time()),
             }
             self.weather_ok = True
+            self.weather_at = time.time()
         return True
 
     # -- 对外 ----------------------------------------------------------
-    def snapshot(self, limit=NEWS_LIMIT):
+    def snapshot(self, limit=None):
         with self._lock:
+            if limit is None:
+                limit = min(NEWS_LIMIT, int(self.cfg["news"].get("count") or NEWS_LIMIT))
             items = [{"id": n["id"], "title": _short(n["title"], 44),
                       "cat": n["cat"], "source": n["source"][:10], "ts": n["ts"]}
                      for n in self.news[:limit]]
@@ -305,11 +330,18 @@ class Feeds:
 
     def state(self):
         with self._lock:
+            cfg = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+            items = [{"id": n["id"], "title": _short(n["title"], 60),
+                      "cat": n["cat"], "source": n["source"][:10], "ts": n["ts"]}
+                     for n in self.news[:12]]
             return {
                 "news": len(self.news), "news_ok": self.news_ok,
                 "weather": dict(self.weather), "weather_ok": self.weather_ok,
-                "at": int(self.at), "error": self.error,
-                "city": self._place["name"],
+                "at": int(self.at), "weather_at": int(self.weather_at),
+                "error": self.error, "city": self._place["name"],
+                "items": items, "sources": {k: dict(v) for k, v in self.sources.items()},
+                "cfg": cfg,
+                "next_news": max(0, cfg["news"]["interval"] * 60 - (time.time() - self.at)),
             }
 
     # -- 线程 ----------------------------------------------------------
@@ -320,18 +352,24 @@ class Feeds:
         self._thread = threading.Thread(target=self._loop, name="feeds", daemon=True)
         self._thread.start()
 
+    def _intervals(self):
+        cfg = self.cfg
+        return (max(60, int(cfg["news"]["interval"]) * 60),
+                max(120, int(cfg["weather"]["interval"]) * 60))
+
     def _loop(self):
         last_news = 0.0
         last_weather = 0.0
         while not self._stop.is_set():
             now = time.time()
-            if now - last_news > self._news_interval:
+            news_gap, weather_gap = self._intervals()
+            if now - last_news > news_gap:
                 last_news = now
                 try:
                     self.refresh_news()
                 except Exception:
                     pass
-            if now - last_weather > self._weather_interval:
+            if now - last_weather > weather_gap:
                 last_weather = now
                 try:
                     self.refresh_weather()
@@ -341,6 +379,21 @@ class Feeds:
 
     def stop(self):
         self._stop.set()
+
+
+def test_source(url, limit=3):
+    """界面上「测试」用：能不能取到、取到几条。"""
+    url = str(url or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        return {"ok": False, "error": "地址要以 http:// 或 https:// 开头"}
+    try:
+        rows = _parse_rss("test", "资讯", _fetch(url, timeout=10), 0)
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:120]}
+    if not rows:
+        return {"ok": False, "error": "没有解析到条目，确认是 RSS / Atom 地址"}
+    return {"ok": True, "n": len(rows),
+            "titles": [r["title"][:40] for r in rows[:limit]]}
 
 
 _default = None
@@ -355,6 +408,7 @@ def default():
 
 if __name__ == "__main__":
     f = Feeds()
+    print("cfg:", feed_config.summary(f.cfg))
     print("weather:", f.refresh_weather(), f.weather_frame())
     print("news:", f.refresh_news(), len(f.news))
     for n in f.news[:6]:

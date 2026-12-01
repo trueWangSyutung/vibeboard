@@ -16,6 +16,8 @@
 #include "vibe_board.h"
 #include "vibe_ui.h"
 #include "vibe_link.h"
+#include "vibe_photo.h"
+#include "vibe_ident.h"
 
 static const char *TAG = "vibe.main";
 
@@ -94,8 +96,10 @@ static void lv_port_init(void)
 extern "C" void app_main(void)
 {
     ESP_LOGI(TAG, "VibeBoard 启动");
+    vibe_ident_log();
 
     vibe_board_init();
+    vibe_photo_init();          // 上电就把相册双缓冲占住，避免运行中 PSRAM 碎片
     lv_port_init();
     vibe_ui_init();
 

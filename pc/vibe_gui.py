@@ -11,6 +11,7 @@
 """
 
 import json
+import logging
 import os
 import sys
 import time
@@ -29,10 +30,12 @@ sys.path.insert(0, str(paths.app_dir()))
 sys.path.insert(0, str(paths.res_dir()))
 
 import agent_hub                                        # noqa: E402
-import service_client                                    # noqa: E402
+import feed_config                                      # noqa: E402
+import service_client                                   # noqa: E402
 import vibe_core                                        # noqa: E402
-from ui_kit import (Badge, Card, Divider, FButton, IconButton, ScrollArea,  # noqa: E402
-                    Segmented, Switch, Theme, dp, font, rounded_rect, text_width)
+from ui_kit import (Badge, Card, Divider, FButton, Field, IconButton,  # noqa: E402
+                    ScrollArea, Segmented, Select, Switch, Theme, dp,
+                    ellipsize_text, font, rounded_rect, text_width)
 
 try:
     from PIL import Image, ImageTk
@@ -41,7 +44,9 @@ except Exception:
     HAS_PIL = False
 
 APP_NAME = "VibeBoard"
-APP_VER = "1.3.0"
+APP_VER = "1.6.0"
+
+log = logging.getLogger("vibe.gui")
 
 FONT = "Microsoft YaHei UI"
 FONT_DISPLAY = "Segoe UI Variable Display"
@@ -139,77 +144,198 @@ SCREEN_DIM = "#8C97A6"
 SCREEN_LINE = "#1C2532"
 
 
-def draw_screen(cv, x, y, w, h, agents, connected, pulse=0.0, tag="scr"):
-    """在画布上画一块“设备屏幕”，内容随尺寸自适应。"""
+SCREEN_TABS = ("看板", "时钟", "通知", "新闻", "设置")
+
+
+def draw_screen(cv, x, y, w, h, agents, connected, pulse=0.0, tag="scr",
+                page=0, weather=None, news=None, notifs=None, photo_img=None):
+    """按设备真实页面画镜像：顶栏 + 五个 Tab + 当前页内容。"""
     cv.create_rectangle(x, y, x + w, y + h, fill=SCREEN_BG, outline="", tags=tag)
 
-    f_title = max(7, int(h * 0.056))
-    f_name = max(8, int(h * 0.062))
-    f_sub = max(7, int(h * 0.049))
-    pad = max(5, w * 0.035)
+    pad = max(5, w * 0.032)
+    f_top = max(6, int(h * 0.046))
+    f_name = max(7, int(h * 0.058))
+    f_sub = max(6, int(h * 0.044))
+    top_h = max(10, h * 0.082)
 
-    top_h = h * 0.145
-    foot_h = h * 0.105
-    needs = [a for a in agents if a["status"] == "needs_you"]
-
-    # 顶栏
+    # 顶栏 + Tab
+    cv.create_rectangle(x, y, x + w, y + top_h, fill="#0E141E", outline="", tags=tag)
     cv.create_text(x + pad, y + top_h * 0.5, anchor="w", text="VibeBoard",
-                   fill=SCREEN_INK, font=(FONT, f_title, "bold"), tags=tag)
-    cv.create_text(x + w - pad, y + top_h * 0.5, anchor="e",
-                   text=time.strftime("%H:%M"), fill=SCREEN_DIM,
-                   font=(FONT, f_title), tags=tag)
-    cv.create_line(x, y + top_h, x + w, y + top_h, fill=SCREEN_LINE, tags=tag)
+                   fill=SCREEN_INK, font=(FONT, f_top, "bold"), tags=tag)
+    tab_x0 = x + w * 0.33
+    tab_w = (x + w - pad - tab_x0) / len(SCREEN_TABS)
+    for i, name in enumerate(SCREEN_TABS):
+        tx = tab_x0 + i * tab_w + tab_w / 2
+        on = (i == page)
+        cv.create_text(tx, y + top_h * 0.46, text=name,
+                       fill=SCREEN_INK if on else "#5B6675",
+                       font=(FONT, f_sub, "bold" if on else "normal"), tags=tag)
+        if on:
+            cv.create_rectangle(tx - tab_w * 0.26, y + top_h - max(1, h * 0.008),
+                                tx + tab_w * 0.26, y + top_h,
+                                fill="#58A6FF", outline="", tags=tag)
 
     body_y = y + top_h
-    body_h = h - top_h - foot_h
+    body_h = h - top_h
+
+    if page == 1:
+        if photo_img is not None:
+            cv.create_image(x, body_y, anchor="nw", image=photo_img, tags=tag)
+            cv.create_rectangle(x, body_y, x + w, body_y + body_h,
+                                fill="#000000", outline="", stipple="gray50", tags=tag)
+        _draw_clock_body(cv, x, body_y, w, body_h, weather, tag, pad, f_name, f_sub)
+    elif page == 2:
+        _draw_notif_body(cv, x, body_y, w, body_h, notifs, tag, pad, f_name, f_sub)
+    elif page == 3:
+        _draw_news_body(cv, x, body_y, w, body_h, news, tag, pad, f_name, f_sub)
+    elif page == 4:
+        _draw_settings_body(cv, x, body_y, w, body_h, tag, pad, f_name, f_sub)
+    else:
+        _draw_board_body(cv, x, body_y, w, body_h, agents, connected, tag, pad,
+                         f_name, f_sub)
+
+
+def _draw_board_body(cv, x, y, w, h, agents, connected, tag, pad, f_name, f_sub):
+    foot_h = h * 0.13
+    needs = [a for a in agents if a["status"] == "needs_you"]
+    body_y, body_h = y, h - foot_h
 
     if needs:
-        bar = min(26, body_h * 0.24)
+        bar = min(h * 0.2, h * 0.24)
         cv.create_rectangle(x, body_y, x + w, body_y + bar, fill="#F0A020",
                             outline="", tags=tag)
-        cv.create_text(x + pad, body_y + bar * 0.52, anchor="w",
-                       text=f"!  {len(needs)} 个任务在等你", fill="#1A1206",
-                       font=(FONT, f_sub + 1, "bold"), tags=tag)
+        cv.create_text(x + pad, body_y + bar * 0.54, anchor="w",
+                       text="!  %d 个任务在等你" % len(needs), fill="#1A1206",
+                       font=(FONT, f_sub, "bold"), tags=tag)
         body_y += bar
         body_h -= bar
 
     rows = agents[:3]
     if not rows:
-        cv.create_text(x + w / 2, y + top_h + body_h * 0.42, text="暂无会话",
+        cv.create_text(x + w / 2, y + h * 0.38, text="暂无会话",
                        fill=SCREEN_DIM, font=(FONT, f_name), tags=tag)
-        cv.create_text(x + w / 2, y + top_h + body_h * 0.62,
-                       text="开始对话后会亮起来", fill="#5B6675",
-                       font=(FONT, f_sub), tags=tag)
+        cv.create_text(x + w / 2, y + h * 0.56, text="开始对话后会亮起来",
+                       fill="#5B6675", font=(FONT, f_sub), tags=tag)
     else:
-        rh = min(body_h / max(1, len(rows)), h * 0.2)
+        rh = min(body_h / max(1, len(rows)), h * 0.26)
         for i, a in enumerate(rows):
             ry = body_y + i * rh
             col = {"working": "#4ADE80", "needs_you": "#F0A020",
-                   "error": "#F87171", "done": "#8FA6FF", "idle": "#6B7684"}.get(a["status"])
-            cv.create_rectangle(x + pad, ry + rh * 0.2, x + pad + max(2, w * 0.008),
+                   "error": "#F87171", "done": "#8FA6FF",
+                   "idle": "#6B7684"}.get(a["status"], "#6B7684")
+            cv.create_rectangle(x + pad, ry + rh * 0.2, x + pad + max(2, w * 0.009),
                                 ry + rh * 0.8, fill=col, outline="", tags=tag)
-
-            name_x = x + pad + max(6, w * 0.024)
-            cv.create_text(name_x, ry + rh * 0.33, anchor="w", text=a["name"],
+            nx = x + pad + max(6, w * 0.026)
+            cv.create_text(nx, ry + rh * 0.34, anchor="w", text=a["name"],
                            fill=SCREEN_INK, font=(FONT, f_name, "bold"), tags=tag)
-            cv.create_text(x + w - pad, ry + rh * 0.33, anchor="e",
+            cv.create_text(x + w - pad, ry + rh * 0.34, anchor="e",
                            text=STATUS_TEXT.get(a["status"], ""), fill=col,
                            font=(FONT, f_sub, "bold"), tags=tag)
-            if rh > h * 0.16:
-                sub = a["action"] or a["project"]
-                cv.create_text(name_x, ry + rh * 0.68, anchor="w",
-                               text=ellipsize(sub, (FONT, f_sub), w - pad * 2 - 18),
+            if rh > h * 0.17:
+                cv.create_text(nx, ry + rh * 0.68, anchor="w",
+                               text=ellipsize(a["action"] or a["project"],
+                                              (FONT, f_sub), w - pad * 2 - 18),
                                fill=SCREEN_DIM, font=(FONT, f_sub), tags=tag)
 
-    # 底栏
-    cv.create_line(x, y + h - foot_h, x + w, y + h - foot_h, fill=SCREEN_LINE, tags=tag)
+    cv.create_line(x, y + h - foot_h, x + w, y + h - foot_h,
+                   fill=SCREEN_LINE, tags=tag)
     cv.create_text(x + pad, y + h - foot_h * 0.5, anchor="w",
                    text="已同步" if connected else "未连接",
                    fill="#4ADE80" if connected else "#6B7684",
                    font=(FONT, f_sub), tags=tag)
     cv.create_text(x + w - pad, y + h - foot_h * 0.5, anchor="e",
-                   text=f"{len(agents)} 个会话", fill="#5B6675",
+                   text="%d 个会话" % len(agents), fill="#5B6675",
                    font=(FONT, f_sub), tags=tag)
+
+
+def _draw_clock_body(cv, x, y, w, h, weather, tag, pad, f_name, f_sub):
+    wx = weather or {}
+    now = time.localtime()
+    week = "日一二三四五六"[now.tm_wday]
+    cv.create_text(x + pad, y + h * 0.06, anchor="w",
+                   text="%d月%d日  星期%s" % (now.tm_mon, now.tm_mday, week),
+                   fill=SCREEN_INK, font=(FONT, f_sub), tags=tag)
+
+    big = max(12, int(h * 0.36))
+    cv.create_text(x + pad, y + h * 0.14, anchor="nw",
+                   text=time.strftime("%H:%M"), fill="#F0F6FC",
+                   font=(FONT, big, "bold"), tags=tag)
+    cv.create_text(x + w - pad, y + h * 0.34, anchor="e",
+                   text=time.strftime("%S"), fill="#8C97A6",
+                   font=(FONT, max(7, int(h * 0.11))), tags=tag)
+
+    line_y = y + h * 0.7
+    cv.create_line(x + pad, line_y, x + w - pad, line_y, fill=SCREEN_LINE, tags=tag)
+    if wx:
+        cv.create_text(x + pad, line_y + h * 0.13, anchor="w",
+                       text="%s %s°C" % (wx.get("desc") or "", wx.get("temp", "--")),
+                       fill=SCREEN_INK, font=(FONT, f_name, "bold"), tags=tag)
+        sub = " ".join(x for x in (wx.get("city"), wx.get("wind")) if x)
+        cv.create_text(x + pad, line_y + h * 0.26, anchor="w",
+                       text=ellipsize(sub, (FONT, f_sub), w - pad * 2),
+                       fill=SCREEN_DIM, font=(FONT, f_sub), tags=tag)
+    else:
+        cv.create_text(x + pad, line_y + h * 0.13, anchor="w",
+                       text="等待天气", fill=SCREEN_DIM, font=(FONT, f_sub), tags=tag)
+
+
+def _draw_notif_body(cv, x, y, w, h, notifs, tag, pad, f_name, f_sub):
+    n = notifs or {}
+    items = list(n.get("items") or [])[:3]
+    cv.create_text(x + pad, y + h * 0.08, anchor="w", text="通知中心",
+                   fill=SCREEN_INK, font=(FONT, f_name, "bold"), tags=tag)
+    cv.create_text(x + w - pad, y + h * 0.08, anchor="e",
+                   text="%d 条" % int(n.get("count") or 0), fill="#58A6FF",
+                   font=(FONT, f_sub), tags=tag)
+    if not items:
+        cv.create_text(x + w / 2, y + h * 0.55, text="暂无通知",
+                       fill="#5B6675", font=(FONT, f_sub), tags=tag)
+        return
+    for i, it in enumerate(items):
+        ry = y + h * (0.2 + i * 0.26)
+        cv.create_text(x + pad, ry, anchor="w",
+                       text=ellipsize(it.get("app") or "", (FONT, f_sub), w * 0.3),
+                       fill="#58A6FF", font=(FONT, f_sub, "bold"), tags=tag)
+        cv.create_text(x + pad, ry + h * 0.11, anchor="w",
+                       text=ellipsize(it.get("title") or it.get("body") or "",
+                                      (FONT, f_sub), w - pad * 2),
+                       fill=SCREEN_INK, font=(FONT, f_sub), tags=tag)
+
+
+def _draw_news_body(cv, x, y, w, h, news, tag, pad, f_name, f_sub):
+    n = news or {}
+    items = list(n.get("items") or [])[:4]
+    cv.create_text(x + pad, y + h * 0.06, anchor="w", text="资讯",
+                   fill=SCREEN_INK, font=(FONT, f_name, "bold"), tags=tag)
+    cv.create_text(x + w - pad, y + h * 0.06, anchor="e",
+                   text="%d 条" % int(n.get("count") or 0), fill="#58A6FF",
+                   font=(FONT, f_sub), tags=tag)
+    if not items:
+        cv.create_text(x + w / 2, y + h * 0.55, text="还没有资讯",
+                       fill="#5B6675", font=(FONT, f_sub), tags=tag)
+        return
+    for i, it in enumerate(items):
+        ry = y + h * (0.17 + i * 0.2)
+        cv.create_text(x + pad, ry, anchor="w", text=it.get("cat") or "资讯",
+                       fill="#58A6FF", font=(FONT, f_sub), tags=tag)
+        cv.create_text(x + pad + w * 0.14, ry, anchor="w",
+                       text=ellipsize(it.get("title") or "", (FONT, f_sub),
+                                      w - pad * 2 - w * 0.14),
+                       fill=SCREEN_INK, font=(FONT, f_sub), tags=tag)
+
+
+def _draw_settings_body(cv, x, y, w, h, tag, pad, f_name, f_sub):
+    cv.create_text(x + pad, y + h * 0.08, anchor="w", text="设置",
+                   fill=SCREEN_INK, font=(FONT, f_name, "bold"), tags=tag)
+    rows = ("屏幕亮度", "新通知高亮", "Micro SD 卡", "USB 串口", "固件版本")
+    for i, name in enumerate(rows):
+        ry = y + h * (0.24 + i * 0.14)
+        cv.create_text(x + pad, ry, anchor="w", text=name,
+                       fill=SCREEN_INK, font=(FONT, f_sub), tags=tag)
+        val = ("70%" if i == 0 else "开" if i == 1 else "已挂载" if i == 2
+               else "在线" if i == 3 else APP_VER)
+        cv.create_text(x + w - pad, ry, anchor="e", text=val,
+                       fill="#8C97A6", font=(FONT, f_sub), tags=tag)
 
 
 class DeviceView(tk.Canvas):
@@ -223,6 +349,12 @@ class DeviceView(tk.Canvas):
         self.agents = []
         self.connected = False
         self.pulse = 0.0
+        self.page = 0
+        self.weather = {}
+        self.news = {}
+        self.notifs = {}
+        self.dev_photo = None       # (文件夹, 文件名)：镜像时钟页时贴上去
+        self._mirror_photo = None
         self._photo = None
         self._cache = {}
         self._pil = None
@@ -238,11 +370,36 @@ class DeviceView(tk.Canvas):
         self.configure(bg=color)
         self.render()
 
-    def update_data(self, agents, connected, pulse=0.0):
+    def update_data(self, agents, connected, pulse=0.0, page=0,
+                    weather=None, news=None, notifs=None, photo=None):
         self.agents = agents
         self.connected = connected
         self.pulse = pulse
+        self.page = int(page or 0)
+        self.weather = weather or {}
+        self.news = news or {}
+        self.notifs = notifs or {}
+        self.dev_photo = photo
         self.render()
+
+    def _photo_img(self, w, h):
+        """时钟页的镜像图：读应用目录里的副本，换图才重算。"""
+        if not self.dev_photo or not HAS_PIL:
+            return None
+        folder, name = self.dev_photo[0], self.dev_photo[1]
+        png = self.dev_photo[2] if len(self.dev_photo) > 2 else ""
+        key = (png or name, w, h)
+        if getattr(self, "_photo_key", None) == key:
+            return self._mirror_photo
+        try:
+            import album as album_mod
+            src = Path(png) if (png and os.path.isfile(png)) else Path(folder) / name
+            im = album_mod.thumb(src, max(1, w), max(1, h))
+            self._mirror_photo = ImageTk.PhotoImage(im)
+            self._photo_key = key
+            return self._mirror_photo
+        except Exception:
+            return None
 
     def _img_for(self, w, h):
         key = (w, h)
@@ -278,14 +435,21 @@ class DeviceView(tk.Canvas):
             self.create_image(ox, oy, anchor="nw", image=self._photo)
             scr = meta.get("screen") or {}
             k = tw / iw
+            sw = scr.get("w", iw) * k
+            sh = scr.get("h", ih) * k
             draw_screen(self, ox + scr.get("x", 0) * k, oy + scr.get("y", 0) * k,
-                        scr.get("w", iw) * k, scr.get("h", ih) * k,
-                        self.agents, self.connected, self.pulse)
+                        sw, sh, self.agents, self.connected, self.pulse,
+                        page=self.page, weather=self.weather,
+                        news=self.news, notifs=self.notifs,
+                        photo_img=self._photo_img(int(sw), int(sh * (294 / 320.0))))
         else:
             self.create_rectangle(1, oy, w - 1, oy + th, fill="#0A0A0A",
                                   outline="", width=0)
-            draw_screen(self, margin + dp(16), oy + dp(16),
-                        tw - dp(32), th - dp(32), self.agents, self.connected, self.pulse)
+            sw, sh = tw - dp(32), th - dp(32)
+            draw_screen(self, margin + dp(16), oy + dp(16), sw, sh,
+                        self.agents, self.connected, self.pulse, page=self.page,
+                        weather=self.weather, news=self.news, notifs=self.notifs,
+                        photo_img=self._photo_img(int(sw), int(sh * (294 / 320.0))))
 
         # 非拉伸场景（概览卡片）按宽度定高，避免出现大片空白
         if not self._expanding():
@@ -468,6 +632,8 @@ class App(tk.Tk):
             ("overview", "\uE80F", "概览"),
             ("agents", "\uE716", "智能体"),
             ("device", "\uE7F4", "设备"),
+            ("feeds", "\uE7C3", "资讯"),
+            ("album", "\uE91B", "相册"),
             ("settings", "\uE713", "设置"),
         ):
             item = NavItem(nav, t, glyph, label,
@@ -540,6 +706,12 @@ class App(tk.Tk):
     def _render_page(self):
         if not self.body.winfo_exists():
             return
+        if getattr(self, "_feed_tick", None):
+            try:
+                self.after_cancel(self._feed_tick)
+            except Exception:
+                pass
+            self._feed_tick = None
         for w in self.body.winfo_children():
             w.destroy()
         self._page_built = self.page
@@ -549,6 +721,8 @@ class App(tk.Tk):
             "overview": ("概览", "所有 AI 智能体的实时状态"),
             "agents": ("智能体", "添加并管理要监听的 AI 工具"),
             "device": ("设备", "桌面小屏正在显示的内容"),
+            "feeds": ("资讯与天气", "新闻源、刷新频率和天气位置都在电脑上配置"),
+            "album": ("相册与固件", "把照片推到时钟页做背景，也能就地升级固件"),
             "settings": ("设置", "外观与数据来源"),
         }[self.page]
         self.lbl_title.configure(text=title)
@@ -563,6 +737,10 @@ class App(tk.Tk):
             self._page_agents()
         elif self.page == "device":
             self._page_device()
+        elif self.page == "feeds":
+            self._page_feeds()
+        elif self.page == "album":
+            self._page_album()
         else:
             self._page_settings()
         self._refresh(hard=True)
@@ -799,9 +977,17 @@ class App(tk.Tk):
         self.dev_view = DeviceView(card.body, t)
         self.dev_view.pack(fill="both", expand=True, pady=(dp(8), 0))
 
+        row = tk.Frame(card.body, bg=t.card)
+        row.pack(fill="x", pady=(dp(6), 0))
+        tk.Label(row, text="让小屏翻到：", bg=t.card, fg=t.text3,
+                 font=(FONT, 9)).pack(side="left")
+        for i, name in enumerate(("看板", "时钟", "通知", "新闻", "设置")):
+            FButton(row, t, name, lambda n=i: self.svc.device_page(n), height=26,
+                    size=8).pack(side="left", padx=(dp(5), 0))
         tk.Label(card.body,
                  text="屏幕内容与设备上显示的完全一致，这里只是镜像。",
-                 bg=t.card, fg=t.text3, font=(FONT, 9)).pack(anchor="w")
+                 bg=t.card, fg=t.text3, font=(FONT, 9)).pack(anchor="w",
+                                                              pady=(dp(6), 0))
 
         info = Card(right, t, fill=t.card, radius=12, pad=(16))
         info.pack(fill="x")
@@ -838,13 +1024,16 @@ class App(tk.Tk):
         spec.pack(fill="x", pady=(dp(14), 0))
         tk.Label(spec.body, text="屏幕", bg=t.card, fg=t.text,
                  font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, dp(6)))
+        self.spec_dev = {}
         for k, v in (("分辨率", "480 × 320"), ("刷新", "每秒同步一次"),
-                     ("连接", "USB 自动识别")):
+                     ("连接", "USB 自动识别"), ("序列号", "—"),
+                     ("固件", "—"), ("分区", "—")):
             row = tk.Frame(spec.body, bg=t.card)
             row.pack(fill="x", pady=dp(3))
             tk.Label(row, text=k, bg=t.card, fg=t.text3, font=(FONT, 9)).pack(side="left")
-            tk.Label(row, text=v, bg=t.card, fg=t.text2,
-                     font=(FONT, 9)).pack(side="right")
+            val = tk.Label(row, text=v, bg=t.card, fg=t.text2, font=(FONT, 9))
+            val.pack(side="right")
+            self.spec_dev[k] = val
 
     def _reconnect(self):
         self.svc.reconnect()
@@ -880,11 +1069,846 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    # -- 资讯与天气 ----------------------------------------------------
+    def _page_feeds(self):
+        """新闻源、刷新节奏、天气位置——都在电脑上配，小屏只负责显示。"""
+        t = self.theme
+        cfg, _state = self.svc.feeds_config()
+        if not cfg or "news" not in cfg:
+            cfg = feed_config.defaults()
+        cfg = feed_config.normalize(cfg)
+        self._feed_work = cfg
+        self._feed_sources = [dict(s) for s in cfg["news"]["sources"]]
+
+        wrap = tk.Frame(self.body, bg=t.bg)
+        wrap.pack(fill="both", expand=True)
+
+        self._feed_actions(wrap)
+
+        area = ScrollArea(wrap, t)
+        area.pack(fill="both", expand=True)
+        host = area.inner
+
+        host.columnconfigure(0, weight=1)
+        host.columnconfigure(1, minsize=dp(336))
+        left = tk.Frame(host, bg=t.bg)
+        left.grid(row=0, column=0, sticky="nsew")
+        right = tk.Frame(host, bg=t.bg)
+        right.grid(row=0, column=1, sticky="new", padx=(dp(14), 0))
+
+        self._feed_left(left)
+        self._feed_right(right)
+        self._update_feed_status()
+        self._feeds_poll()
+
+    # ---- 底部操作条
+    def _feed_actions(self, parent):
+        t = self.theme
+        bar = tk.Frame(parent, bg=t.bg)
+        bar.pack(fill="x", pady=(0, dp(10)))
+        FButton(bar, t, "保存并刷新", self._save_feeds, variant="accent",
+                height=34).pack(side="left")
+        FButton(bar, t, "立即抓取", self._now_refresh, height=34).pack(
+            side="left", padx=(dp(8), 0))
+        FButton(bar, t, "恢复默认", self._reset_feeds, height=34).pack(
+            side="left", padx=(dp(8), 0))
+        self.feed_hint = tk.Label(bar, text="改动后点「保存并刷新」，小屏下一帧就按新配置走",
+                                  bg=t.bg, fg=t.text3, font=(FONT, 9))
+        self.feed_hint.pack(side="left", padx=(dp(14), 0))
+
+    def _hint(self, text, color=None):
+        try:
+            self.feed_hint.configure(text=text, fg=color or self.theme.text3)
+        except Exception:
+            pass
+
+    # ---- 左栏：新闻源
+    def _feed_left(self, parent):
+        t = self.theme
+        news = self._feed_work["news"]
+
+        card = Card(parent, t, fill=t.card, radius=12, pad=(18))
+        card.pack(fill="x")
+
+        head = tk.Frame(card.body, bg=t.card)
+        head.pack(fill="x")
+        tk.Label(head, text="新闻源", bg=t.card, fg=t.text,
+                 font=(FONT, 12, "bold")).pack(side="left")
+        self.feed_badge = Badge(head, t, "读取中…", t.text3, size=8, height=20)
+        self.feed_badge.pack(side="right")
+
+        row = tk.Frame(card.body, bg=t.card)
+        row.pack(fill="x", pady=(dp(8), 0))
+        self.n_sw = Switch(row, t, news["on"], command=lambda v: self._feed_dirty())
+        self.n_sw.pack(side="left")
+        tk.Label(row, text="在资讯页显示这些内容（关掉后屏幕不再出现新闻）",
+                 bg=t.card, fg=t.text2, font=(FONT, 9)).pack(side="left",
+                                                              padx=(dp(10), 0))
+
+        Divider(card.body, t).pack(fill="x", pady=(dp(12), dp(10)))
+
+        self._src_box = tk.Frame(card.body, bg=t.card)
+        self._src_box.pack(fill="x")
+        self._render_sources()
+
+        add = tk.Frame(card.body, bg=t.card)
+        add.pack(fill="x", pady=(dp(12), 0))
+        self.f_name = Field(add, t, width=96, height=30, placeholder="名称")
+        self.f_name.pack(side="left")
+        self.f_cat = Field(add, t, width=86, height=30, placeholder="分类")
+        self.f_cat.pack(side="left", padx=(dp(8), 0))
+        self.f_url = Field(add, t, width=240, height=30, placeholder="RSS / Atom 地址")
+        self.f_url.pack(side="left", fill="x", expand=True, padx=(dp(8), 0))
+        FButton(add, t, "添加", self._add_source, variant="accent", height=30,
+                size=9).pack(side="left", padx=(dp(8), 0))
+        FButton(add, t, "测试", self._test_source, height=30,
+                size=9).pack(side="left", padx=(dp(6), 0))
+
+        Divider(card.body, t).pack(fill="x", pady=(dp(14), dp(12)))
+
+        rows = tk.Frame(card.body, bg=t.card)
+        rows.pack(fill="x")
+        self.n_iv = self._seg_row(rows, "刷新间隔",
+                                  feed_config.NEWS_INTERVAL_CHOICES,
+                                  "%d 分钟", news["interval"])
+        self.n_count = self._seg_row(rows, "显示条数",
+                                     feed_config.COUNT_CHOICES,
+                                     "%d 条", news["count"])
+        keep_labels = {24: "24 小时", 72: "3 天", 168: "7 天"}
+        self.n_keep = self._seg_row(rows, "保留时长", feed_config.KEEP_CHOICES,
+                                    None, news["keep_hours"], keep_labels)
+
+    def _seg_row(self, parent, label, values, fmt, current, labels=None,
+                 min_width=56):
+        """一行「标签 + 分段选择」，返回 Segmented（用 .value 取序号）。"""
+        t = self.theme
+        row = tk.Frame(parent, bg=t.card)
+        row.pack(fill="x", pady=(0, dp(10)))
+        tk.Label(row, text=label, bg=t.card, fg=t.text2, font=(FONT, 9),
+                 width=6, anchor="w").pack(side="left")
+        if labels:
+            options = [labels.get(v, str(v)) for v in values]
+        else:
+            options = [fmt % v for v in values]
+        idx = (values.index(current) if current in values
+               else min(range(len(values)), key=lambda i: abs(values[i] - current)))
+        seg = Segmented(row, t, options, idx, height=28, min_width=min_width, size=9)
+        seg.pack(side="left")
+        return seg
+
+    def _render_sources(self):
+        t = self.theme
+        box = self._src_box
+        for w in box.winfo_children():
+            w.destroy()
+        self._src_sw = []
+
+        if not self._feed_sources:
+            tk.Label(box, text="还没有新闻源，在下面填地址加一个。", bg=t.card,
+                     fg=t.text3, font=(FONT, 9)).pack(anchor="w", pady=dp(4))
+            return
+
+        stats = (self.svc.feeds or {}).get("sources") or {}
+        for i, src in enumerate(self._feed_sources):
+            if i:
+                Divider(box, t).pack(fill="x")
+            row = tk.Frame(box, bg=t.card)
+            row.pack(fill="x", pady=dp(6))
+
+            sw = Switch(row, t, src.get("on", True), width=38, height=20,
+                        command=lambda v: self._feed_dirty())
+            sw.pack(side="left", pady=dp(2))
+            self._src_sw.append(sw)
+
+            IconButton(row, t, "\uE711", lambda idx=i: self._del_source(idx),
+                       size=26).pack(side="right", padx=(dp(8), 0))
+            Badge(row, t, src.get("cat") or "资讯", t.text3, size=8,
+                  height=20).pack(side="right", padx=(dp(8), 0))
+
+            st = stats.get(src["url"]) or {}
+            dot = tk.Canvas(row, width=dp(7), height=dp(7), bg=t.card,
+                            highlightthickness=0, bd=0)
+            dot.pack(side="left", padx=(dp(10), dp(6)))
+            color = (t.text3 if not st else
+                     (t.success if st.get("ok") else t.critical))
+            dot.create_oval(0, 0, dp(7), dp(7), fill=color, outline="")
+
+            tk.Label(row, text=src["name"], bg=t.card, fg=t.text,
+                     font=(FONT, 9, "bold")).pack(side="left")
+            url = tk.Label(row, text=src["url"], bg=t.card, fg=t.text3,
+                           font=(FONT, 8), anchor="w")
+            url.pack(side="left", fill="x", expand=True, padx=(dp(10), 0))
+            url.bind("<Configure>",
+                     lambda e, lab=url, full=src["url"]:
+                     lab.configure(text=ellipsize_text((FONT, 8), full,
+                                                       max(20, e.width - dp(4)))))
+
+    def _feed_dirty(self):
+        self._hint("有改动还没保存", self.theme.caution)
+
+    def _del_source(self, idx):
+        if 0 <= idx < len(self._feed_sources):
+            gone = self._feed_sources.pop(idx)
+            self._render_sources()
+            self._hint(f"已移除「{gone['name']}」，点保存生效", self.theme.caution)
+
+    def _add_source(self):
+        url = self.f_url.get()
+        if not url.lower().startswith(("http://", "https://")):
+            self._hint("地址要形如 https://example.com/feed", self.theme.critical)
+            return
+        if any(s["url"] == url for s in self._feed_sources):
+            self._hint("这个地址已经在列表里了", self.theme.caution)
+            return
+        if len(self._feed_sources) >= feed_config.MAX_SOURCES:
+            self._hint("最多 %d 个源，先删掉一些" % feed_config.MAX_SOURCES,
+                       self.theme.caution)
+            return
+        item = feed_config.normalize_source({
+            "name": self.f_name.get(), "cat": self.f_cat.get(),
+            "url": url, "on": True})
+        if not item:
+            self._hint("地址看起来不对", self.theme.critical)
+            return
+        self._feed_sources.append(item)
+        self._render_sources()
+        self.f_name.set("")
+        self.f_cat.set("")
+        self.f_url.set("")
+        self._hint(f"已加入「{item['name']}」，点保存后开始抓取", self.theme.success)
+
+    def _test_source(self):
+        url = self.f_url.get()
+        if not url:
+            self._hint("先在地址栏填一个 RSS 地址再测试", self.theme.caution)
+            return
+        self._hint("正在测试这个地址…", self.theme.text3)
+
+        def work():
+            r = self.svc.test_feed(url)
+            if r.get("ok"):
+                head = r.get("titles") or []
+                text = "能取到 %d 条，例如：%s" % (r.get("n", 0), head[0] if head else "")
+                self.after(0, lambda: self._hint(text, self.theme.success))
+            else:
+                self.after(0, lambda: self._hint("测试失败：" + str(r.get("error"))[:80],
+                                                 self.theme.critical))
+
+        import threading
+        threading.Thread(target=work, name="feed-test", daemon=True).start()
+
+    # ---- 右栏：天气位置 + 当前内容
+    def _feed_right(self, parent):
+        t = self.theme
+        w = self._feed_work["weather"]
+
+        card = Card(parent, t, fill=t.card, radius=12, pad=(18))
+        card.pack(fill="x")
+
+        head = tk.Frame(card.body, bg=t.card)
+        head.pack(fill="x")
+        tk.Label(head, text="天气位置", bg=t.card, fg=t.text,
+                 font=(FONT, 12, "bold")).pack(side="left")
+        self.w_sw = Switch(head, t, w["on"], command=lambda v: self._feed_dirty())
+        self.w_sw.pack(side="right")
+
+        tk.Label(card.body, text="时钟页显示的天气按这里的位置取，"
+                                 "选城市会填好经纬度，也可以直接改坐标。",
+                 bg=t.card, fg=t.text2, font=(FONT, 9), justify="left",
+                 wraplength=dp(290)).pack(anchor="w", pady=(dp(6), dp(10)))
+
+        row = tk.Frame(card.body, bg=t.card)
+        row.pack(fill="x", pady=(0, dp(8)))
+        tk.Label(row, text="城市", bg=t.card, fg=t.text2, font=(FONT, 9),
+                 width=5, anchor="w").pack(side="left")
+        self.w_city = Select(row, t, feed_config.CITY_NAMES, w["city"],
+                             command=self._pick_city, width=200, height=30, size=9)
+        self.w_city.pack(side="left", fill="x", expand=True)
+
+        row2 = tk.Frame(card.body, bg=t.card)
+        row2.pack(fill="x", pady=(0, dp(8)))
+        tk.Label(row2, text="纬度", bg=t.card, fg=t.text2, font=(FONT, 9),
+                 width=5, anchor="w").pack(side="left")
+        self.w_lat = Field(row2, t, "%.4f" % w["lat"], width=92, height=30, size=9)
+        self.w_lat.pack(side="left")
+        tk.Label(row2, text="经度", bg=t.card, fg=t.text2, font=(FONT, 9)).pack(
+            side="left", padx=(dp(10), dp(6)))
+        self.w_lon = Field(row2, t, "%.4f" % w["lon"], width=92, height=30, size=9)
+        self.w_lon.pack(side="left", fill="x", expand=True)
+
+        self.w_iv = self._seg_row(card.body, "刷新",
+                                  feed_config.WEATHER_INTERVAL_CHOICES,
+                                  "%d 分钟", w["interval"],
+                                  {15: "15 分", 30: "30 分", 60: "1 时", 120: "2 时"},
+                                  min_width=42)
+
+        card2 = Card(parent, t, fill=t.card, radius=12, pad=(18))
+        card2.pack(fill="x", pady=(dp(14), 0))
+        tk.Label(card2.body, text="小屏上现在的内容", bg=t.card, fg=t.text,
+                 font=(FONT, 12, "bold")).pack(anchor="w")
+        self.preview_box = tk.Frame(card2.body, bg=t.card)
+        self.preview_box.pack(fill="x", pady=(dp(8), 0))
+
+    def _pick_city(self, name):
+        hit = feed_config.nearest_city(name)
+        if hit:
+            self.w_lat.set("%.4f" % hit[1])
+            self.w_lon.set("%.4f" % hit[2])
+        self._feed_dirty()
+
+    # ---- 状态 / 预览
+    def _feeds_poll(self):
+        if self.page != "feeds" or not self.winfo_exists():
+            return
+        try:
+            self._update_feed_status()
+        except Exception:
+            pass
+        self._feed_tick = self.after(3000, self._feeds_poll)
+
+    def _update_feed_status(self):
+        t = self.theme
+        st = self.svc.feeds or {}
+        online = bool(st.get("cfg"))
+        n = int(st.get("news") or 0)
+        wx = st.get("weather") or {}
+        err = st.get("error") or ""
+
+        try:
+            if not online:
+                self.feed_badge.set_text("等待后台服务", t.text3)
+            elif n:
+                self.feed_badge.set_text("%d 条 · %s" % (n, ago(st.get("at"))), t.success)
+            elif err:
+                self.feed_badge.set_text("抓取失败", t.critical)
+            else:
+                self.feed_badge.set_text("还没抓取", t.text3)
+        except Exception:
+            pass
+
+        box = getattr(self, "preview_box", None)
+        if box is None or not box.winfo_exists():
+            return
+        for w in box.winfo_children():
+            w.destroy()
+
+        def line(label, value, color=None, bold=False):
+            row = tk.Frame(box, bg=t.card)
+            row.pack(fill="x", pady=dp(2))
+            tk.Label(row, text=label, bg=t.card, fg=t.text3, font=(FONT, 8),
+                     width=5, anchor="w").pack(side="left")
+            lab = tk.Label(row, text=value, bg=t.card, fg=color or t.text2,
+                           font=(FONT, 9, "bold" if bold else "normal"),
+                           anchor="w", justify="left", wraplength=dp(220))
+            lab.pack(side="left", fill="x", expand=True)
+            return lab
+
+        if wx:
+            line("天气", "%s %s %s°C" % (wx.get("city") or "", wx.get("desc") or "",
+                                        wx.get("temp", "—")), t.text, True)
+            line("风力", wx.get("wind") or "—")
+        else:
+            line("天气", "还没有数据", t.text3)
+        line("资讯", ("共 %d 条 · %s 更新" % (n, ago(st.get("at")))) if n else "还没有数据",
+             t.text if n else t.text3)
+        src = st.get("sources") or {}
+        if src:
+            bad = [v.get("name") for v in src.values() if not v.get("ok")]
+            txt = "%d 个源 · %d 个正常" % (len(src), len(src) - len(bad))
+            if bad:
+                txt += "（%s 失败）" % "、".join(bad[:2])
+            line("源", txt, t.text2 if not bad else t.caution)
+
+        for it in (st.get("items") or [])[:3]:
+            row = tk.Frame(box, bg=t.card)
+            row.pack(fill="x", pady=dp(1))
+            tk.Label(row, text="·", bg=t.card, fg=t.text3,
+                     font=(FONT, 9)).pack(side="left", padx=(dp(2), dp(6)))
+            title = ellipsize(it.get("title") or "", (FONT, 8), dp(248))
+            tk.Label(row, text=title, bg=t.card, fg=t.text2,
+                     font=(FONT, 8), anchor="w").pack(side="left", fill="x",
+                                                       expand=True)
+        if err:
+            tk.Label(box, text=err[:120], bg=t.card, fg=t.critical,
+                     font=(FONT, 8), anchor="w", justify="left",
+                     wraplength=dp(290)).pack(fill="x", pady=(dp(6), 0))
+        tk.Frame(box, bg=t.card, height=dp(2)).pack(fill="x")
+
+    # ---- 保存 / 刷新 / 重置
+    def _collect_feeds(self):
+        cfg = self._feed_work
+        news = cfg["news"]
+        news["on"] = bool(self.n_sw.value)
+        news["interval"] = feed_config.NEWS_INTERVAL_CHOICES[self.n_iv.value]
+        news["count"] = feed_config.COUNT_CHOICES[self.n_count.value]
+        news["keep_hours"] = feed_config.KEEP_CHOICES[self.n_keep.value]
+        rows = []
+        for src, sw in zip(self._feed_sources, self._src_sw):
+            item = dict(src)
+            item["on"] = bool(sw.value)
+            rows.append(item)
+        news["sources"] = rows
+
+        w = cfg["weather"]
+        w["on"] = bool(self.w_sw.value)
+        w["interval"] = feed_config.WEATHER_INTERVAL_CHOICES[self.w_iv.value]
+        w["city"] = (self.w_city.get() or "北京")[:12]
+        for key, field in (("lat", self.w_lat), ("lon", self.w_lon)):
+            try:
+                w[key] = float(field.get())
+            except (TypeError, ValueError):
+                pass
+        return cfg
+
+    def _save_feeds(self):
+        try:
+            cfg = self._collect_feeds()
+        except Exception as e:
+            self._hint("配置没填完：%s" % e, self.theme.critical)
+            return
+        saved = self.svc.save_feeds(cfg)
+        if saved:
+            self._feed_work = saved
+            self._feed_sources = [dict(s) for s in saved["news"]["sources"]]
+            self._hint("已保存 · %s，正在按新配置抓取" % time.strftime("%H:%M"),
+                       self.theme.success)
+            self.after(1500, self._update_feed_status)
+        else:
+            self._hint("保存失败，确认后台服务在运行", self.theme.critical)
+
+    def _now_refresh(self):
+        if self.svc.refresh_feeds():
+            self._hint("正在重新抓取资讯和天气…", self.theme.text3)
+            self.after(2500, self._update_feed_status)
+        else:
+            self._hint("后台服务没响应", self.theme.critical)
+
+    def _reset_feeds(self):
+        if not messagebox.askyesno("恢复默认", "会把新闻源、刷新节奏和天气位置"
+                                              "都还原成出厂设置，继续吗？", parent=self):
+            return
+        saved = self.svc.save_feeds(feed_config.defaults())
+        if saved:
+            self._feed_work = saved
+            self._feed_sources = [dict(s) for s in saved["news"]["sources"]]
+            self._hint("已恢复默认配置", self.theme.success)
+        self.after(60, self._render_page)
+
+    # -- 相册与固件 ----------------------------------------------------
+    def _page_album(self):
+        """相册轮播 + 串口固件升级：两件事都靠 USB 直传，不走网络。"""
+        t = self.theme
+        cfg, state = self.svc.album_config()
+        cfg = dict(feed_config.defaults()["album"], **(cfg or {}))
+        self._album_work = cfg
+        self._album_state = state or {}
+        self._fw_path = ""
+        self._fw_pct = -1
+        self._al_shown = None
+
+        wrap = tk.Frame(self.body, bg=t.bg)
+        wrap.pack(fill="both", expand=True)
+
+        bar = tk.Frame(wrap, bg=t.bg)
+        bar.pack(fill="x", pady=(0, dp(10)))
+        FButton(bar, t, "保存设置", self._save_album, variant="accent",
+                height=34).pack(side="left")
+        FButton(bar, t, "换下一张", self._push_photo_now, height=34).pack(
+            side="left", padx=(dp(8), 0))
+        FButton(bar, t, "选一张照片…", self._pick_photo_file, height=34).pack(
+            side="left", padx=(dp(8), 0))
+        self.album_hint = tk.Label(
+            bar, text="照片先裁成 480×294、压成 16 位色存一份副本，再传给小屏",
+            bg=t.bg, fg=t.text3, font=(FONT, 9))
+        self.album_hint.pack(side="left", padx=(dp(14), 0))
+
+        area = ScrollArea(wrap, t)
+        area.pack(fill="both", expand=True)
+        host = area.inner
+        host.columnconfigure(0, weight=1, minsize=dp(400))
+        host.columnconfigure(1, weight=0, minsize=dp(340))
+        left = tk.Frame(host, bg=t.bg)
+        left.grid(row=0, column=0, sticky="nsew")
+        right = tk.Frame(host, bg=t.bg)
+        right.grid(row=0, column=1, sticky="new", padx=(dp(14), 0))
+
+        # 两栏各自兜住异常：一栏出错不至于整页塌成空白
+        for builder, parent in ((self._album_left, left), (self._album_right, right)):
+            try:
+                builder(parent)
+            except Exception:
+                log.exception("相册页构建失败：%s", getattr(builder, "__name__", "?"))
+        self._album_poll()
+
+    def _album_hint(self, text, color=None):
+        try:
+            self.album_hint.configure(text=text, fg=color or self.theme.text3)
+        except Exception:
+            pass
+
+    # ---- 左栏：轮播设置
+    def _album_left(self, parent):
+        t = self.theme
+        cfg = self._album_work
+
+        card = Card(parent, t, fill=t.card, radius=12, pad=(18))
+        card.pack(fill="x")
+        head = tk.Frame(card.body, bg=t.card)
+        head.pack(fill="x")
+        tk.Label(head, text="相册轮播", bg=t.card, fg=t.text,
+                 font=(FONT, 12, "bold")).pack(side="left")
+        self.album_badge = Badge(head, t, "未启用", t.text3, size=8, height=20)
+        self.album_badge.pack(side="right")
+
+        row = tk.Frame(card.body, bg=t.card)
+        row.pack(fill="x", pady=(dp(10), 0))
+        self.al_sw = Switch(row, t, cfg["on"], command=lambda v: self._album_dirty())
+        self.al_sw.pack(side="left")
+        tk.Label(row, text="时钟页用照片做背景（平时只有时间与天气）",
+                 bg=t.card, fg=t.text2, font=(FONT, 9)).pack(side="left", padx=(dp(10), 0))
+
+        Divider(card.body, t).pack(fill="x", pady=(dp(12), dp(10)))
+
+        tk.Label(card.body, text="照片目录", bg=t.card, fg=t.text2,
+                 font=(FONT, 9)).pack(anchor="w")
+        row = tk.Frame(card.body, bg=t.card)
+        row.pack(fill="x", pady=(dp(6), 0))
+        self.al_path = Field(row, t, value=cfg["folder"], height=32,
+                             placeholder="选一个放照片的文件夹")
+        self.al_path.pack(side="left", fill="x", expand=True)
+        # 路径长的时候把光标视角推到末尾，露出目录名而不是只剩盘符
+        self.after(60, lambda: self.al_path.entry.xview_moveto(1.0))
+        FButton(row, t, "选择…", self._pick_album_folder, height=32,
+                size=9).pack(side="left", padx=(dp(8), 0))
+        FButton(row, t, "打开", self._open_album_folder, height=32,
+                size=9).pack(side="left", padx=(dp(6), 0))
+        self.al_count = tk.Label(card.body, text="", bg=t.card, fg=t.text3,
+                                 font=(FONT, 9))
+        self.al_count.pack(anchor="w", pady=(dp(6), 0))
+
+        Divider(card.body, t).pack(fill="x", pady=(dp(12), dp(10)))
+
+        row = tk.Frame(card.body, bg=t.card)
+        row.pack(fill="x")
+        tk.Label(row, text="副本缓存", bg=t.card, fg=t.text2, font=(FONT, 9),
+                 width=8, anchor="w").pack(side="left")
+        self.al_cache = tk.Label(row, text="读取中…", bg=t.card, fg=t.text3,
+                                 font=(FONT, 9), anchor="w")
+        self.al_cache.pack(side="left")
+        FButton(row, t, "打开", self._open_cache_dir, height=26,
+                size=8).pack(side="right")
+
+        Divider(card.body, t).pack(fill="x", pady=(dp(12), dp(10)))
+
+        row = tk.Frame(card.body, bg=t.card)
+        row.pack(fill="x")
+        tk.Label(row, text="换图间隔", bg=t.card, fg=t.text2, font=(FONT, 9),
+                 width=8, anchor="w").pack(side="left")
+        vals = feed_config.ALBUM_INTERVAL_CHOICES
+        idx = (vals.index(cfg["interval"]) if cfg["interval"] in vals
+               else min(range(len(vals)), key=lambda i: abs(vals[i] - cfg["interval"])))
+        self.al_interval = Segmented(row, t, ["%d 分钟" % v for v in vals], idx,
+                                     command=lambda i: self._album_dirty(),
+                                     height=30, min_width=64, size=9)
+        self.al_interval.pack(side="left")
+
+        row = tk.Frame(card.body, bg=t.card)
+        row.pack(fill="x", pady=(dp(10), 0))
+        tk.Label(row, text="播放顺序", bg=t.card, fg=t.text2, font=(FONT, 9),
+                 width=8, anchor="w").pack(side="left")
+        self.al_order = Segmented(row, t, ["按文件名", "随机"], 
+                                  1 if cfg["order"] == "shuffle" else 0,
+                                  command=lambda i: self._album_dirty(),
+                                  height=30, min_width=72, size=9)
+        self.al_order.pack(side="left")
+
+        note = ("选中的照片先裁成 480×294、转成 16 位色，存一份副本到应用目录，\n"
+                "预览和小屏都读这份副本，切图不会再卡。竖图裁成横屏比例，\n"
+                "带旋转信息的自动摆正。支持 JPG、PNG、WebP、BMP。")
+        tk.Label(card.body, text=note, bg=t.card, fg=t.text3, font=(FONT, 9),
+                 justify="left", wraplength=dp(430)).pack(anchor="w",
+                                                          pady=(dp(12), 0))
+
+    # ---- 右栏：预览 + 固件
+    def _album_right(self, parent):
+        t = self.theme
+        card = Card(parent, t, fill=t.card, radius=12, pad=(16))
+        card.pack(fill="x")
+        head = tk.Frame(card.body, bg=t.card)
+        head.pack(fill="x")
+        tk.Label(head, text="小屏上现在这张", bg=t.card, fg=t.text,
+                 font=(FONT, 11, "bold")).pack(side="left")
+        self.al_photo_badge = Badge(head, t, "—", t.text3, size=8, height=20)
+        self.al_photo_badge.pack(side="right")
+        self.al_preview = tk.Label(card.body, text="还没有推送过照片", bg=t.card,
+                                   fg=t.text3, font=(FONT, 9), height=9)
+        self.al_preview.pack(fill="x", pady=(dp(8), dp(6)))
+        self.al_photo_info = tk.Label(card.body, text="", bg=t.card, fg=t.text2,
+                                      font=(FONT, 9), anchor="w", justify="left")
+        self.al_photo_info.pack(fill="x")
+
+        fw = Card(parent, t, fill=t.card, radius=12, pad=(16))
+        fw.pack(fill="x", pady=(dp(14), 0))
+        tk.Label(fw.body, text="固件升级", bg=t.card, fg=t.text,
+                 font=(FONT, 11, "bold")).pack(anchor="w")
+        self.fw_info = tk.Label(fw.body, text="读取中…", bg=t.card, fg=t.text2,
+                                font=(FONT, 9), anchor="w", justify="left")
+        self.fw_info.pack(fill="x", pady=(dp(6), dp(6)))
+        self.fw_prog = tk.Label(fw.body, text="", bg=t.card, fg=t.accent,
+                                font=(FONT, 9), anchor="w")
+        self.fw_prog.pack(fill="x")
+
+        row = tk.Frame(fw.body, bg=t.card)
+        row.pack(fill="x", pady=(dp(8), 0))
+        FButton(row, t, "选择 .bin…", self._pick_firmware, height=30,
+                size=9).pack(side="left")
+        FButton(row, t, "推送并升级", self._push_firmware, variant="accent",
+                height=30, size=9).pack(side="left", padx=(dp(8), 0))
+        tk.Label(fw.body,
+                 text="走的是另一块 OTA 分区：升级失败仍会从当前分区启动，\n"
+                      "整个过程约 40 秒（大部分时间在擦写 flash），期间小屏会显示进度。",
+                 bg=t.card, fg=t.text3, font=(FONT, 8), justify="left").pack(
+                     anchor="w", pady=(dp(8), 0))
+
+    # ---- 相册操作
+    def _album_dirty(self):
+        self._album_hint("改动要记得点「保存设置」", self.theme.caution)
+
+    def _pick_album_folder(self):
+        p = filedialog.askdirectory(title="选择放照片的文件夹",
+                                    initialdir=self._album_work.get("folder") or "")
+        if not p:
+            return
+        self._album_work["folder"] = p
+        self.al_path.set(p)
+        self.after(30, lambda: self.al_path.entry.xview_moveto(1.0))
+        self._album_dirty()
+
+    def _open_album_folder(self):
+        p = self._album_work.get("folder") or ""
+        try:
+            if p and os.path.isdir(p):
+                os.startfile(p)
+            else:
+                self._album_hint("目录还不存在，先选一个", self.theme.critical)
+        except Exception:
+            pass
+
+    def _collect_album(self):
+        cfg = dict(self._album_work)
+        cfg["on"] = bool(self.al_sw.on)
+        cfg["folder"] = self.al_path.get()
+        cfg["interval"] = feed_config.ALBUM_INTERVAL_CHOICES[self.al_interval.value]
+        cfg["order"] = "shuffle" if self.al_order.value == 1 else "next"
+        return cfg
+
+    def _save_album(self):
+        cfg = self._collect_album()
+        if cfg["on"] and not os.path.isdir(cfg["folder"] or ""):
+            self._album_hint("相册目录无效，先选一个放照片的文件夹", self.theme.critical)
+            return
+        saved = self.svc.save_album(cfg)
+        if saved:
+            self._album_work = dict(saved)
+            self._album_hint("已保存 · %s" % time.strftime("%H:%M"), self.theme.success)
+            self._update_album_status()
+        else:
+            self._album_hint("保存失败，确认后台服务在运行", self.theme.critical)
+
+    def _push_photo_now(self):
+        cfg = self._collect_album()
+        if not os.path.isdir(cfg["folder"] or ""):
+            self._album_hint("先选一个放照片的文件夹", self.theme.critical)
+            return
+        self.svc.save_album(cfg)
+        self._album_work = cfg
+        if not self.svc.push_photo():
+            self._album_hint("推送失败：设备没连上或服务没响应", self.theme.critical)
+            return
+        self._album_hint("已发给设备，正在换图…", self.theme.text3)
+        self._al_shown = None
+        self.after(1200, self._update_album_status)
+
+    def _pick_photo_file(self):
+        """挑一张照片：先裁好存副本，再推给设备。"""
+        folder = self._album_work.get("folder") or ""
+        p = filedialog.askopenfilename(
+            title="选一张照片放到小屏上",
+            initialdir=folder if os.path.isdir(folder) else "",
+            filetypes=[("图片", "*.jpg *.jpeg *.png *.webp *.bmp *.gif *.tif *.tiff"),
+                       ("所有文件", "*.*")])
+        if not p:
+            return
+        self._album_hint("正在裁切、压缩并保存副本…", self.theme.text3)
+        self.update_idletasks()
+        if not self.svc.push_photo(p):
+            self._album_hint("推送失败：设备没连上或服务没响应", self.theme.critical)
+            return
+        self._album_hint("副本已存好并推给小屏 · %s" % os.path.basename(p),
+                         self.theme.success)
+        self._al_shown = None
+        self.after(900, self._update_album_status)
+
+    def _open_cache_dir(self):
+        try:
+            d = (self.svc.album or {}).get("cache_dir") or ""
+            if d and os.path.isdir(d):
+                os.startfile(d)
+            else:
+                self._album_hint("副本目录还没建好，先选一张照片", self.theme.caution)
+        except Exception:
+            pass
+
+    # ---- 固件
+    def _pick_firmware(self):
+        p = filedialog.askopenfilename(
+            title="选择固件文件", filetypes=[("固件镜像", "*.bin"), ("所有文件", "*.*")],
+            initialdir=str(Path(self.svc.ota_info().get("path") or "")).rsplit("\\", 1)[0]
+            if self.svc.ota_info().get("path") else "")
+        if p:
+            self._fw_path = p
+            info = self.svc.ota_info()
+            self.fw_info.configure(text="已选择：%s（%.1fMB）" % (
+                os.path.basename(p), os.path.getsize(p) / 1048576.0))
+
+    def _push_firmware(self):
+        p = self._fw_path
+        if not p:
+            info = self.svc.ota_info()
+            p = info.get("path") or ""
+        if not p or not os.path.isfile(p):
+            messagebox.showinfo("没有固件", "先点「选择 .bin…」挑一个固件文件。\n"
+                                          "自己编译的话在 firmware/build/vibeboard.bin。",
+                                parent=self)
+            return
+        if not messagebox.askyesno(
+                "推送固件升级",
+                "会把 %s\n写进设备的另一块 OTA 分区，完成后设备自动重启。\n"
+                "升级中请不要拔 USB，继续吗？" % os.path.basename(p), parent=self):
+            return
+        if not self.svc.push_firmware(p):
+            self._album_hint("升级没能开始：设备没连上或服务没响应", self.theme.critical)
+            return
+        self._fw_pct = 0
+        self.fw_prog.configure(text="0% · 正在写入…")
+        self._album_hint("升级中，设备会自动重启一次", self.theme.caution)
+
+    # ---- 状态轮询
+    def _album_poll(self):
+        if self.page != "album":
+            return
+        try:
+            self._update_album_status()
+        except Exception:
+            pass
+        self.after(2000, self._album_poll)
+
+    def _update_album_status(self):
+        t = self.theme
+        if not self.body.winfo_exists():
+            return
+        st = (self.svc.album or {})
+        n = int(st.get("count") or 0)
+        try:
+            txt = ("目录里 %d 张图 · 上次推送 %s" % (n, st.get("last") or "—")
+                   if n else "目录里还没有图片（支持 jpg / png / webp / bmp）")
+            if self.al_count.cget("text") != txt:
+                self.al_count.configure(text=txt)
+            if st.get("on"):
+                self.album_badge.set_text("轮播中", t.success)
+            else:
+                self.album_badge.set_text("已关闭", t.text3)
+            cb = int(st.get("cache_bytes") or 0)
+            ctxt = "%d 份 · %s" % (int(st.get("cached") or 0),
+                                   ("%.1fMB" % (cb / 1048576.0)) if cb else "0MB")
+            if self.al_cache.cget("text") != ctxt:
+                self.al_cache.configure(text=ctxt)
+        except Exception:
+            pass
+
+        # 设备侧信息
+        dev = self.svc.device or {}
+        self._render_album_preview(dev.get("photo_png") or "",
+                                   dev.get("photo") or st.get("photo") or "",
+                                   dev.get("photo_key") or "")
+
+        fw_txt = []
+        fw_txt.append("设备序列号：%s" % (dev.get("sn") or "未连接"))
+        fw_txt.append("当前固件：%s（分区 %s）" % (dev.get("fw") or "—",
+                                              dev.get("slot") or "—"))
+        try:
+            ftxt = "\n".join(fw_txt)
+            if self.fw_info.cget("text") != ftxt:
+                self.fw_info.configure(text=ftxt)
+        except Exception:
+            pass
+
+        pct = int(dev.get("ota") or 0)
+        msg = dev.get("ota_msg") or ""
+        try:
+            if 0 < pct < 100:
+                self.fw_prog.configure(text="%d%% · 正在写入另一块分区…" % pct)
+            elif pct >= 100 or msg == "ota.ok":
+                self.fw_prog.configure(text="完成，设备正在重启…")
+            elif msg == "ota.bad":
+                self.fw_prog.configure(text="升级失败，设备仍从原分区启动")
+            else:
+                self.fw_prog.configure(text="")
+        except Exception:
+            pass
+
+    def _render_album_preview(self, png_path, name, key=""):
+        """预览读应用目录里的副本（已经是 480×294），不再每次解原图。"""
+        t = self.theme
+        sig = (key or png_path or name)
+        if sig == getattr(self, "_al_shown", None):
+            return
+        if not (png_path or name):
+            try:
+                self.al_preview.configure(image="", text="还没有推送过照片",
+                                          width=0, height=9)
+                self.al_photo_badge.set_text("—", t.text3)
+                self.al_photo_info.configure(text="")
+            except Exception:
+                pass
+            self._al_shown = sig
+            return
+        try:
+            import album as album_mod
+            src = png_path or ""
+            if not src and key:
+                p = album_mod.copy_png(key)
+                src = str(p) if p else ""
+            if not src:
+                folder = (self._album_work or {}).get("folder") or ""
+                src = str(Path(folder) / name) if (name and folder) else ""
+            if not src or not os.path.isfile(src):
+                raise FileNotFoundError(name or "副本不存在")
+            ppm = album_mod.preview_ppm(src, width=dp(280))
+            self._al_img = tk.PhotoImage(data=ppm, format="ppm")
+            # Label 带图片时 height/width 按像素算，不显式给就会把图压成一条
+            self.al_preview.configure(image=self._al_img, text="",
+                                      width=self._al_img.width(),
+                                      height=self._al_img.height())
+            self.al_photo_badge.set_text("已上屏", t.success)
+            self.al_photo_info.configure(text="%s · 480×294 · 副本已存，推进去约 275KB"
+                                              % (name or "副本"))
+            self._al_shown = sig
+        except Exception:
+            try:
+                self.al_preview.configure(image="", text="这张图预览失败（%s）" % name)
+                self.al_photo_badge.set_text("预览失败", t.caution)
+            except Exception:
+                pass
+
     # -- 设置页 --------------------------------------------------------
     def _page_settings(self):
         t = self.theme
-        wrap = tk.Frame(self.body, bg=t.bg)
-        wrap.pack(fill="both", expand=True)
+        outer = tk.Frame(self.body, bg=t.bg)
+        outer.pack(fill="both", expand=True)
+        area = ScrollArea(outer, t)
+        area.pack(fill="both", expand=True)
+        wrap = area.inner
 
         card = Card(wrap, t, fill=t.card, radius=12, pad=(18))
         card.pack(fill="x")
@@ -898,6 +1922,25 @@ class App(tk.Tk):
                   height=32, min_width=78).pack(side="left")
         tk.Label(row, text="界面会跟着切换，设备屏幕不受影响。", bg=t.card, fg=t.text3,
                  font=(FONT, 9)).pack(side="left", padx=(dp(16), 0))
+
+        cardf = Card(wrap, t, fill=t.card, radius=12, pad=(18))
+        cardf.pack(fill="x", pady=(dp(14), 0))
+        headf = tk.Frame(cardf.body, bg=t.card)
+        headf.pack(fill="x")
+        tk.Label(headf, text="资讯与天气", bg=t.card, fg=t.text,
+                 font=(FONT, 11, "bold")).pack(side="left")
+        FButton(headf, t, "去配置", lambda: self._switch_page("feeds"), height=30,
+                size=9).pack(side="right")
+        cfg_f, _ = self.svc.feeds_config()
+        tk.Label(cardf.body,
+                 text=feed_config.summary(cfg_f) if cfg_f else "还没有读到配置",
+                 bg=t.card, fg=t.text2, font=(FONT, 9),
+                 justify="left").pack(anchor="w", pady=(dp(8), 0))
+        tk.Label(cardf.body,
+                 text="小屏「资讯」「时钟」两页的内容都由这里决定：RSS 源清单、"
+                      "刷新频率、一页显示几条、保留多久，以及天气的城市和坐标。",
+                 bg=t.card, fg=t.text3, font=(FONT, 9), justify="left",
+                 wraplength=dp(720)).pack(anchor="w", pady=(dp(4), 0))
 
         card2 = Card(wrap, t, fill=t.card, radius=12, pad=(18))
         card2.pack(fill="x", pady=(dp(14), 0))
@@ -1056,6 +2099,17 @@ class App(tk.Tk):
             self._refresh_overview(agents, connected, sig, hard)
         elif self.page == "device":
             self._refresh_device(agents, connected)
+        elif self.page == "album":
+            self._refresh_device(agents, connected)
+
+    def _dev_photo(self):
+        """给小屏镜像用的照片：优先用应用目录里的副本（480×294，缩起来很快）。"""
+        dev = self.svc.device or {}
+        name = dev.get("photo") or ""
+        if not name:
+            return None
+        return ((self.svc.album or {}).get("folder") or "", name,
+                dev.get("photo_png") or "")
 
     def _refresh_overview(self, agents, connected, sig, hard):
         t = self.theme
@@ -1075,7 +2129,14 @@ class App(tk.Tk):
 
         # 设备预览：每帧都要画（时间会变）
         try:
-            self.dev_view.update_data(agents, connected, self._pulse)
+            dev = self.svc.device or {}
+            photo = self._dev_photo()
+            self.dev_view.update_data(agents, connected, self._pulse,
+                                      page=self.link.page,
+                                      weather=self.svc.feeds.get("weather"),
+                                      news=self.svc.feeds,
+                                      notifs=self.store.notifications,
+                                      photo=photo)
             self.badge_dev.set_text("已连接" if connected else "未连接",
                                     t.success if connected else t.text3)
             if connected:
@@ -1091,7 +2152,14 @@ class App(tk.Tk):
     def _refresh_device(self, agents, connected):
         t = self.theme
         try:
-            self.dev_view.update_data(agents, connected, self._pulse)
+            dev = self.svc.device or {}
+            photo = self._dev_photo()
+            self.dev_view.update_data(agents, connected, self._pulse,
+                                      page=self.link.page,
+                                      weather=self.svc.feeds.get("weather"),
+                                      news=self.svc.feeds,
+                                      notifs=self.store.notifications,
+                                      photo=photo)
             self.badge_dev2.set_text("已连接" if connected else "未连接",
                                      t.success if connected else t.text3)
             if connected:
@@ -1101,6 +2169,13 @@ class App(tk.Tk):
                 txt = "设备离线。\n插上 USB 后会自动连接，无需任何设置。"
             self.dev_state_lbl.configure(text=txt)
             self._refresh_notices()
+            dev = self.svc.device or {}
+            try:
+                self.spec_dev["序列号"].configure(text=dev.get("sn") or "—")
+                self.spec_dev["固件"].configure(text=dev.get("fw") or "—")
+                self.spec_dev["分区"].configure(text=dev.get("slot") or "—")
+            except Exception:
+                pass
         except Exception:
             pass
 

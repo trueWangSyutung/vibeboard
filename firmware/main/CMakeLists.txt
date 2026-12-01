@@ -5,7 +5,11 @@ idf_component_register(
          "vibe_board.cpp"
          "vibe_ui.cpp"
          "vibe_storage.cpp"
+         "vibe_photo.cpp"
+         "vibe_ota.cpp"
+         "vibe_ident.cpp"
     INCLUDE_DIRS "."
     REQUIRES "esp_bsp" "esp_lv_port" "vibe_fonts" "lvgl" "esp_timer" "espressif__cjson" "nvs_flash"
              "esp_driver_gpio" "esp_driver_uart" "esp_driver_usb_serial_jtag" "fatfs" "esp_driver_sdmmc"
+             "app_update" "esp_partition" "esp_hw_support" "esp_rom"
 )

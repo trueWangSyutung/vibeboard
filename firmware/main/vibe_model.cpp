@@ -178,6 +178,60 @@ bool vibe_parse_detail(const char *json, size_t len, VibeNewsDetail *out)
     return true;
 }
 
+bool vibe_parse_blob(const char *json, size_t len, VibeBlob *out)
+{
+    if (!json || !out) return false;
+    cJSON *root = cJSON_ParseWithLength(json, len);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    VibeBlob b;
+    b.kind = json_str(root, "kind");
+    if (b.kind == "photo.end" || b.kind == "ota.end") {
+        cJSON_Delete(root);
+        out->kind = b.kind;          // 结束标记，交给上层忽略
+        out->valid = false;
+        return true;
+    }
+    if (b.kind != "photo.begin" && b.kind != "ota.begin") {
+        cJSON_Delete(root);
+        return false;
+    }
+    const cJSON *w = cJSON_GetObjectItemCaseSensitive(root, "w");
+    const cJSON *h = cJSON_GetObjectItemCaseSensitive(root, "h");
+    const cJSON *n = cJSON_GetObjectItemCaseSensitive(root, "len");
+    const cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "crc");
+    b.w = cJSON_IsNumber(w) ? w->valueint : 0;
+    b.h = cJSON_IsNumber(h) ? h->valueint : 0;
+    b.len = cJSON_IsNumber(n) ? (uint32_t)n->valuedouble : 0;
+    b.crc = cJSON_IsNumber(c) ? (uint32_t)c->valuedouble : 0;
+    b.valid = b.len > 0;
+    cJSON_Delete(root);
+    const bool ok = b.valid;
+    *out = std::move(b);
+    return ok;
+}
+
+bool vibe_parse_cmd(const char *json, size_t len, VibeCmd *out)
+{
+    if (!json || !out) return false;
+    cJSON *root = cJSON_ParseWithLength(json, len);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    VibeCmd c;
+    c.kind = json_str(root, "kind");
+    const cJSON *p = cJSON_GetObjectItemCaseSensitive(root, "p");
+    if (cJSON_IsNumber(p)) c.p = p->valueint;
+    c.valid = !c.kind.empty();
+    cJSON_Delete(root);
+    const bool ok = c.valid;
+    *out = std::move(c);
+    return ok;
+}
+
 VibeStatus vibe_status_from_str(const char *s)
 {
     if (!s) return VibeStatus::Idle;

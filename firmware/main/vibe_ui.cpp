@@ -13,17 +13,22 @@
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 
 #include "lvgl.h"
 #include "lv_port.h"
 #include "vibe_link.h"
 #include "vibe_board.h"
 #include "vibe_storage.h"
+#include "vibe_photo.h"
+#include "vibe_ota.h"
+#include "vibe_ident.h"
 
 extern "C" {
 extern const lv_font_t vf_12;
 extern const lv_font_t vf_16;
 extern const lv_font_t vf_24;
+extern const lv_font_t vf_96;
 extern const lv_font_t lv_font_montserrat_48;
 }
 
@@ -62,7 +67,7 @@ static const char *TAG = "vibe.ui";
 #define TAB_W        68
 #define TAB_COUNT    5
 
-#define FW_VERSION   "1.4.0"
+#define FW_VERSION   "1.6.0"
 
 enum {
     PAGE_DASH = 0,
@@ -145,6 +150,9 @@ static lv_obj_t *s_clock_temp;
 static lv_obj_t *s_clock_desc;
 static lv_obj_t *s_clock_place;
 static lv_obj_t *s_clock_usage;
+static lv_obj_t *s_clock_photo;
+static lv_obj_t *s_clock_scrim;
+static lv_obj_t *s_clock_glow[2];
 
 static lv_obj_t *s_notif_count;
 static lv_obj_t *s_notif_empty;
@@ -163,9 +171,16 @@ static lv_obj_t *s_detail_scroll;
 static lv_obj_t *s_set_sd;
 static lv_obj_t *s_set_usb;
 static lv_obj_t *s_set_usage;
+static lv_obj_t *s_set_sn;
+static lv_obj_t *s_set_slot;
 static lv_obj_t *s_bright_label;
 static lv_obj_t *s_bright_slider;
 static switch_t s_sw_highlight;
+
+static lv_obj_t *s_ota_mask;
+static lv_obj_t *s_ota_pct;
+static lv_obj_t *s_ota_bar;
+static lv_obj_t *s_ota_note;
 
 static lv_obj_t *s_alert;
 static lv_obj_t *s_alert_kicker;
@@ -184,12 +199,17 @@ static int         s_wait_detail_id;
 static int64_t     s_detail_req_ms;
 static int64_t     s_toast_until;
 static std::string s_muted_key;
-static std::string s_last_sig;
+static uint64_t    s_sig_hash;          // 内容指纹（FNV-1a），变了才重绘
 static char        s_last_clock[8] = "--:--";
+static char        s_last_hhmm[8] = "--:--";
 static int         s_last_batt = -2;
 static bool        s_last_chg;
 static bool        s_booted;
 static uint32_t    s_last_frames;
+static uint32_t    s_last_packets;
+static uint32_t    s_last_photo_seq;
+static bool        s_snap_valid;        // s_cached 里是不是有效数据
+static VibeSnapshot s_cached;           // 只在有新报文时才整份拷贝
 
 /* ---------------- 小工具 ---------------- */
 static lv_obj_t *new_obj(lv_obj_t *parent)
@@ -223,6 +243,41 @@ static void border(lv_obj_t *o, uint32_t color, int width, lv_border_side_t side
     lv_obj_set_style_border_width(o, width, 0);
     lv_obj_set_style_border_color(o, lv_color_hex(color), 0);
     lv_obj_set_style_border_side(o, side, 0);
+}
+
+// 让下一帧重画：把内容指纹清零即可
+static void ui_mark_dirty(void)
+{
+    s_sig_hash = 0;
+}
+
+// 只有文字真的变了才写 label：LVGL 每次 set_text 都会失效重绘，同一串字也会闪一下
+static void set_text_if(lv_obj_t *label, const char *text)
+{
+    if (!label || !text) return;
+    const char *cur = lv_label_get_text(label);
+    if (cur && strcmp(cur, text) == 0) return;
+    lv_label_set_text(label, text);
+}
+
+static inline uint64_t fnv_bytes(uint64_t h, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static inline uint64_t fnv_str(uint64_t h, const std::string &s)
+{
+    return fnv_bytes(h, s.data(), s.size());
+}
+
+static inline uint64_t fnv_int(uint64_t h, long long v)
+{
+    return fnv_str(h, std::to_string(v));
 }
 
 static std::string upper_ascii(const std::string &in)
@@ -306,6 +361,8 @@ static void toast(const char *text)
 }
 
 /* ---------------- 页面切换 ---------------- */
+static void detail_relayout(void);
+
 static void show_page(int page)
 {
     if (page < 0 || page >= PAGE_COUNT) return;
@@ -319,6 +376,7 @@ static void show_page(int page)
         }
     }
     if (s_detail_page) lv_obj_add_flag(s_detail_page, LV_OBJ_FLAG_HIDDEN);
+    vibe_link_page(page);   // 让电脑端镜像跟着翻页
 
     for (int i = 0; i < TAB_COUNT; i++) {
         bool on = (i == page);
@@ -329,7 +387,7 @@ static void show_page(int page)
             lv_obj_add_flag(s_tab_marks[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
-    s_last_sig.clear();
+    ui_mark_dirty();
 }
 
 static void show_detail_page(void)
@@ -337,9 +395,9 @@ static void show_detail_page(void)
     if (!s_detail_page) return;
     lv_obj_clear_flag(s_detail_page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_detail_page);
-    s_last_sig.clear();
+    detail_relayout();
+    ui_mark_dirty();
 }
-
 /* ---------------- 状态栏 + Tab ---------------- */
 static void tab_clicked(lv_event_t *e)
 {
@@ -436,7 +494,7 @@ static void build_dashboard(void)
         lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_event_cb(c, [](lv_event_t *e) {
             s_focus_idx = (int)(intptr_t)lv_event_get_user_data(e);
-            s_last_sig.clear();
+            ui_mark_dirty();
         }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
         lv_obj_t *bar = new_obj(c);
@@ -519,7 +577,7 @@ static void build_dashboard(void)
             s_muted_key = a.id.empty() ? a.name : a.id;
             vibe_link_ack(s_muted_key.c_str());
             toast("已确认，提醒已静音");
-            s_last_sig.clear();
+            ui_mark_dirty();
         } else {
             toast("已静音，出现新提醒会再弹出");
         }
@@ -536,12 +594,25 @@ static void build_clock(void)
     lv_obj_add_flag(page, LV_OBJ_FLAG_HIDDEN);
     s_pages[PAGE_CLOCK] = page;
 
-    // 顶部两个渐隐光斑，凑出原型那点氛围
+    /* 相册层：PC 推过来的 RGB565 照片铺满整页，上面压一层暗色蒙版保证时间可读 */
+    s_clock_photo = lv_img_create(page);
+    lv_obj_set_pos(s_clock_photo, 0, 0);
+    lv_obj_set_size(s_clock_photo, W, BODY_H);
+    lv_obj_add_flag(s_clock_photo, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_clock_photo, LV_OBJ_FLAG_CLICKABLE);
+
+    s_clock_scrim = new_obj(page);
+    fill_rect(s_clock_scrim, 0, 0, W, BODY_H, 0x000000, 0, LV_OPA_50);
+    lv_obj_add_flag(s_clock_scrim, LV_OBJ_FLAG_HIDDEN);
+
+    // 顶部两个渐隐光斑，凑出原型那点氛围（有照片时让位）
     lv_obj_t *glow = new_obj(page);
     fill_rect(glow, -40, -60, 240, 200, 0x58A6FF, 120, LV_OPA_10);
+    s_clock_glow[0] = glow;
 
     lv_obj_t *glow2 = new_obj(page);
     fill_rect(glow2, 300, 150, 240, 200, 0xA371F7, 120, LV_OPA_10);
+    s_clock_glow[1] = glow2;
 
     s_clock_date = new_label(page, &vf_16, C_TEXT, "--");
     lv_obj_set_pos(s_clock_date, 18, 10);
@@ -557,16 +628,12 @@ static void build_clock(void)
     lv_obj_set_style_pad_bottom(s_clock_tag, 2, 0);
     lv_obj_align(s_clock_tag, LV_ALIGN_TOP_RIGHT, -16, 10);
 
-    s_clock_hhmm = new_label(page, &lv_font_montserrat_48, 0xF0F6FC, "--:--");
+    s_clock_hhmm = new_label(page, &vf_96, 0xF0F6FC, "--:--");
     lv_obj_set_style_text_letter_space(s_clock_hhmm, 2, 0);
-    lv_obj_align(s_clock_hhmm, LV_ALIGN_TOP_MID, -8, 52);
-    lv_obj_set_style_transform_zoom(s_clock_hhmm, 512, 0);   // 48px → 96px
-    lv_obj_update_layout(s_clock_hhmm);
-    lv_obj_set_style_transform_pivot_x(s_clock_hhmm, lv_obj_get_width(s_clock_hhmm) / 2, 0);
-    lv_obj_set_style_transform_pivot_y(s_clock_hhmm, lv_obj_get_height(s_clock_hhmm) / 2, 0);
+    lv_obj_set_pos(s_clock_hhmm, 16, 44);
 
     s_clock_ss = new_label(page, &vf_24, C_MUTED, "--");
-    lv_obj_align(s_clock_ss, LV_ALIGN_TOP_MID, 158, 128);
+    lv_obj_set_pos(s_clock_ss, 316, 96);
 
     lv_obj_t *line = new_obj(page);
     fill_rect(line, 18, 196, W - 36, 1, C_BORDER, 0, LV_OPA_COVER);
@@ -806,22 +873,47 @@ static void build_detail_page(void)
     lv_obj_add_flag(s_detail_scroll, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(s_detail_scroll, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(s_detail_scroll, LV_SCROLLBAR_MODE_AUTO);
-    lv_obj_set_flex_flow(s_detail_scroll, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_all(s_detail_scroll, 14, 0);
-    lv_obj_set_style_pad_row(s_detail_scroll, 6, 0);
+    // 不用 flex：长正文 + 自动换行 + flex 会让 LVGL 递归排版，UI 任务卡死
+    lv_obj_set_style_pad_all(s_detail_scroll, 0, 0);
 
     s_detail_title = new_label(s_detail_scroll, &vf_24, C_TEXT, "");
     lv_obj_set_width(s_detail_title, W - 28);
     lv_label_set_long_mode(s_detail_title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_detail_title, 14, 12);
 
     s_detail_meta = new_label(s_detail_scroll, &vf_12, C_DIM, "");
     lv_obj_set_width(s_detail_meta, W - 28);
     lv_label_set_long_mode(s_detail_meta, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(s_detail_meta, 14, 48);
 
     s_detail_body = new_label(s_detail_scroll, &vf_12, 0xC9D1D9, "");
     lv_obj_set_width(s_detail_body, W - 28);
     lv_label_set_long_mode(s_detail_body, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(s_detail_body, 4, 0);
+    lv_obj_set_pos(s_detail_body, 14, 76);
+}
+
+/* 手动排版：标题、来源、正文依次下排，避免 flex 递归 */
+static void detail_relayout(void)
+{
+    if (!s_detail_title || !s_detail_meta || !s_detail_body) return;
+    const lv_coord_t x = 14;
+    const lv_coord_t w = W - 28;
+    lv_coord_t y = 12;
+
+    lv_obj_set_width(s_detail_title, w);
+    lv_obj_set_pos(s_detail_title, x, y);
+    lv_obj_update_layout(s_detail_title);
+    y += lv_obj_get_height(s_detail_title) + 6;
+
+    lv_obj_set_width(s_detail_meta, w);
+    lv_obj_set_pos(s_detail_meta, x, y);
+    lv_obj_update_layout(s_detail_meta);
+    y += lv_obj_get_height(s_detail_meta) + 10;
+
+    lv_obj_set_width(s_detail_body, w);
+    lv_obj_set_pos(s_detail_body, x, y);
+    lv_obj_update_layout(s_detail_body);
 }
 
 /* ---------------- 页面 6：设置 ---------------- */
@@ -853,7 +945,7 @@ static void switch_clicked(lv_event_t *e)
     if (!s) return;
     switch_apply(s, !s->on, true);
     if (s->key) vibe_pref_set(s->key, s->on ? 1 : 0);
-    s_last_sig.clear();
+    ui_mark_dirty();
 }
 
 static void new_switch(lv_obj_t *parent, switch_t *s, int x, int y, const char *key, bool def)
@@ -948,11 +1040,38 @@ static void build_settings_page(void)
     lv_obj_set_pos(sdl, 12, 10);
     s_set_sd = new_label(storage, &vf_12, C_MUTED, "正在检测…");
     lv_obj_set_pos(s_set_sd, 12, 36);
-    lv_obj_set_width(s_set_sd, 380);
+    lv_obj_set_width(s_set_sd, 300);
     lv_label_set_long_mode(s_set_sd, LV_LABEL_LONG_DOT);
 
     lv_obj_t *note = new_label(storage, &vf_12, C_DIM, "断链时用卡里的离线快照兜底");
     lv_obj_set_pos(note, 12, 54);
+
+    lv_obj_t *fmt = new_obj(storage);
+    fill_rect(fmt, 344, 6, 108, 26, C_LEFT, 6, LV_OPA_COVER);
+    border(fmt, C_BORDER, 1, LV_BORDER_SIDE_FULL);
+    lv_obj_add_flag(fmt, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(new_label(fmt, &vf_12, C_TEXT, "格式化卡"));
+    lv_obj_add_event_cb(fmt, [](lv_event_t *) {
+        static int64_t armed = 0;
+        if (vibe_storage_ready()) {
+            toast("卡已可用，无需格式化");
+            return;
+        }
+        const int64_t now = esp_timer_get_time() / 1000;
+        if (now - armed > 4000) {
+            armed = now;
+            toast("再点一次：会清空这张卡");
+            return;
+        }
+        armed = 0;
+        toast("正在格式化，请稍候…");
+        lv_refr_now(NULL);
+        if (vibe_storage_format()) {
+            toast("格式化完成，离线快照已可写入");
+        } else {
+            toast("格式化失败，换张卡或先在电脑上格式化为 FAT32");
+        }
+    }, LV_EVENT_CLICKED, nullptr);
 
     /* 链路 */
     lv_obj_t *link_card = settings_card(list, "链路", 74);
@@ -966,11 +1085,12 @@ static void build_settings_page(void)
     lv_obj_set_pos(usbnote, 12, 54);
 
     /* 系统 */
-    lv_obj_t *sys = settings_card(list, "系统", 118);
+    lv_obj_t *sys = settings_card(list, "系统", 152);
     lv_obj_t *fwl = new_label(sys, &vf_16, C_TEXT, "固件版本");
     lv_obj_set_pos(fwl, 12, 10);
-    lv_obj_t *fwv = new_label(sys, &vf_12, C_MUTED, FW_VERSION " · 480×320");
-    lv_obj_set_pos(fwv, 120, 14);
+    s_set_slot = new_label(sys, &vf_12, C_MUTED, "");
+    lv_obj_set_pos(s_set_slot, 108, 14);
+    lv_label_set_text_fmt(s_set_slot, "%s · %s", vibe_ident_fw(), vibe_ident_slot());
 
     lv_obj_t *reboot = new_obj(sys);
     fill_rect(reboot, 300, 6, 96, 26, C_LEFT, 6, LV_OPA_COVER);
@@ -984,13 +1104,20 @@ static void build_settings_page(void)
         esp_restart();
     }, LV_EVENT_CLICKED, nullptr);
 
+    lv_obj_t *snl = new_label(sys, &vf_16, C_TEXT, "序列号");
+    lv_obj_set_pos(snl, 12, 38);
+    s_set_sn = new_label(sys, &vf_12, C_MUTED, vibe_ident_sn());
+    lv_obj_set_pos(s_set_sn, 108, 42);
+    lv_obj_t *hw = new_label(sys, &vf_12, C_DIM, vibe_ident_hw());
+    lv_obj_align(hw, LV_ALIGN_TOP_RIGHT, -12, 42);
+
     s_set_usage = new_label(sys, &vf_12, C_MUTED, "等待用量数据");
-    lv_obj_set_pos(s_set_usage, 12, 46);
+    lv_obj_set_pos(s_set_usage, 12, 68);
     lv_obj_set_width(s_set_usage, 390);
     lv_label_set_long_mode(s_set_usage, LV_LABEL_LONG_DOT);
 
     lv_obj_t *clear = new_obj(sys);
-    fill_rect(clear, 12, 74, 120, 28, C_LEFT, 6, LV_OPA_COVER);
+    fill_rect(clear, 12, 96, 120, 28, C_LEFT, 6, LV_OPA_COVER);
     border(clear, C_BORDER, 1, LV_BORDER_SIDE_FULL);
     lv_obj_add_flag(clear, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_center(new_label(clear, &vf_12, C_TEXT, "清空通知缓存"));
@@ -1000,8 +1127,8 @@ static void build_settings_page(void)
         toast("已请求电脑端清空通知");
     }, LV_EVENT_CLICKED, nullptr);
 
-    lv_obj_t *hint = new_label(sys, &vf_12, C_DIM, "长按 BOOT：回到看板");
-    lv_obj_set_pos(hint, 150, 82);
+    lv_obj_t *hint = new_label(sys, &vf_12, C_DIM, "长按 BOOT：回到看板 · 固件可由电脑端推送升级");
+    lv_obj_set_pos(hint, 12, 130);
 }
 
 /* ---------------- 提醒层 / 离线层 ---------------- */
@@ -1037,7 +1164,7 @@ static void build_alert(void)
             }
             if (!first.empty()) vibe_link_ack(first.c_str());
         }
-        s_last_sig.clear();
+        ui_mark_dirty();
     }, LV_EVENT_CLICKED, nullptr);
 
     lv_obj_t *icon = new_obj(s_alert);
@@ -1099,8 +1226,34 @@ static void build_offline(void)
     }, LV_EVENT_PRESSING, NULL);
 }
 
-static void build_toast(void)
+/* ---------------- 升级遮罩：串口推固件时铺满全屏，进度条实时走 ---------------- */
+static void build_ota_mask(void)
 {
+    s_ota_mask = new_obj(s_screen);
+    lv_obj_set_pos(s_ota_mask, 0, 0);
+    lv_obj_set_size(s_ota_mask, W, H);
+    lv_obj_set_style_bg_color(s_ota_mask, lv_color_hex(C_SCREEN), 0);
+    lv_obj_set_style_bg_opa(s_ota_mask, LV_OPA_COVER, 0);
+    lv_obj_add_flag(s_ota_mask, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_ota_mask, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *title = new_label(s_ota_mask, &vf_24, C_TEXT, "正在升级固件");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 96);
+
+    s_ota_pct = new_label(s_ota_mask, &vf_24, C_BLUE, "0%");
+    lv_obj_align(s_ota_pct, LV_ALIGN_TOP_MID, 0, 138);
+
+    lv_obj_t *track = new_obj(s_ota_mask);
+    fill_rect(track, 60, 186, W - 120, 8, C_TRACK, 4, LV_OPA_COVER);
+
+    s_ota_bar = new_obj(s_ota_mask);
+    fill_rect(s_ota_bar, 60, 186, 6, 8, C_BLUE, 4, LV_OPA_COVER);
+
+    s_ota_note = new_label(s_ota_mask, &vf_12, C_MUTED, "USB 直传 · 完成后自动重启");
+    lv_obj_align(s_ota_note, LV_ALIGN_TOP_MID, 0, 206);
+}
+
+static void build_toast(void){
     s_toast = new_obj(s_screen);
     fill_rect(s_toast, 90, H - 52, 300, 32, 0x1F2630, 8, LV_OPA_COVER);
     border(s_toast, C_BORDER, 1, LV_BORDER_SIDE_FULL);
@@ -1119,19 +1272,35 @@ static void build_toast(void)
 /* ---------------- 渲染：状态栏 ---------------- */
 static void render_status(bool link_ok, bool charging, int batt, const char *clock)
 {
-    lv_obj_set_style_bg_color(s_dot_usb, lv_color_hex(link_ok ? C_GREEN : C_RED), 0);
-    lv_label_set_text(s_lbl_clock, clock);
-    if (batt >= 0) {
-        lv_label_set_text_fmt(s_lbl_batt, "%d%%", batt);
-        int fill_w = (batt * 14) / 100;
-        if (fill_w < 1) fill_w = 1;
-        lv_obj_set_width(s_batt_fill, fill_w);
-        lv_obj_set_style_bg_color(s_batt_fill, lv_color_hex(quota_color(100 - batt)), 0);
-    } else {
-        lv_label_set_text(s_lbl_batt, charging ? "USB" : "--");
-        lv_obj_set_width(s_batt_fill, 14);
-        lv_obj_set_style_bg_color(s_batt_fill, lv_color_hex(C_DIM), 0);
+    // 顶栏每帧都在，但只有值真变了才碰样式/文字，避免无谓重绘
+    static bool last_ok = false;
+    static int  last_b = -99;
+    static bool last_c = false;
+    static bool primed = false;
+
+    if (!primed || link_ok != last_ok) {
+        last_ok = link_ok;
+        lv_obj_set_style_bg_color(s_dot_usb, lv_color_hex(link_ok ? C_GREEN : C_RED), 0);
     }
+    set_text_if(s_lbl_clock, clock);
+    if (!primed || batt != last_b || charging != last_c) {
+        last_b = batt;
+        last_c = charging;
+        if (batt >= 0) {
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%d%%", batt);
+            set_text_if(s_lbl_batt, buf);
+            int fill_w = (batt * 14) / 100;
+            if (fill_w < 1) fill_w = 1;
+            lv_obj_set_width(s_batt_fill, fill_w);
+            lv_obj_set_style_bg_color(s_batt_fill, lv_color_hex(quota_color(100 - batt)), 0);
+        } else {
+            set_text_if(s_lbl_batt, charging ? "USB" : "--");
+            lv_obj_set_width(s_batt_fill, 14);
+            lv_obj_set_style_bg_color(s_batt_fill, lv_color_hex(C_DIM), 0);
+        }
+    }
+    primed = true;
 }
 
 /* ---------------- 渲染：看板 ---------------- */
@@ -1196,37 +1365,38 @@ static void render_clock(const VibeSnapshot &snap, bool link_ok)
 {
     struct tm tm_now = {};
     if (vibe_board_datetime(&tm_now)) {
-        lv_label_set_text_fmt(s_clock_hhmm, "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
-        lv_obj_update_layout(s_clock_hhmm);
-        lv_obj_set_style_transform_pivot_x(s_clock_hhmm,
-                                           lv_obj_get_width(s_clock_hhmm) / 2, 0);
-        lv_obj_set_style_transform_pivot_y(s_clock_hhmm,
-                                           lv_obj_get_height(s_clock_hhmm) / 2, 0);
-        lv_label_set_text_fmt(s_clock_ss, "%02d", tm_now.tm_sec);
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+        set_text_if(s_clock_hhmm, buf);
+        snprintf(buf, sizeof(buf), "%02d", tm_now.tm_sec);
+        set_text_if(s_clock_ss, buf);
         static const char *week[] = {"日", "一", "二", "三", "四", "五", "六"};
-        lv_label_set_text_fmt(s_clock_date, "%d月%d日  星期%s", tm_now.tm_mon + 1,
-                              tm_now.tm_mday, week[tm_now.tm_wday]);
+        snprintf(buf, sizeof(buf), "%d月%d日  星期%s", tm_now.tm_mon + 1,
+                 tm_now.tm_mday, week[tm_now.tm_wday]);
+        set_text_if(s_clock_date, buf);
         lv_obj_set_style_text_color(s_clock_tag, lv_color_hex(C_BLUE), 0);
-        lv_label_set_text(s_clock_tag, "本机时钟");
+        set_text_if(s_clock_tag, "本机时钟");
     } else {
-        lv_label_set_text(s_clock_hhmm, "--:--");
-        lv_label_set_text(s_clock_ss, "--");
-        lv_label_set_text(s_clock_date, "等待时间同步");
-        lv_label_set_text(s_clock_tag, "未校准");
+        set_text_if(s_clock_hhmm, "--:--");
+        set_text_if(s_clock_ss, "--");
+        set_text_if(s_clock_date, "等待时间同步");
+        set_text_if(s_clock_tag, "未校准");
         lv_obj_set_style_text_color(s_clock_tag, lv_color_hex(C_DIM), 0);
     }
 
     if (snap.weather.ok) {
-        lv_label_set_text_fmt(s_clock_temp, "%d°", snap.weather.temp);
-        lv_label_set_text(s_clock_desc, snap.weather.desc.c_str());
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d°", snap.weather.temp);
+        set_text_if(s_clock_temp, buf);
+        set_text_if(s_clock_desc, snap.weather.desc.c_str());
         std::string place = snap.weather.city;
         if (!snap.weather.wind.empty()) place += " · " + snap.weather.wind;
         if (snap.weather.hum > 0) place += " · 湿度 " + std::to_string(snap.weather.hum) + "%";
-        lv_label_set_text(s_clock_place, place.c_str());
+        set_text_if(s_clock_place, place.c_str());
     } else {
-        lv_label_set_text(s_clock_temp, "--°");
-        lv_label_set_text(s_clock_desc, link_ok ? "天气获取中" : "等待 PC 连接");
-        lv_label_set_text(s_clock_place, link_ok ? "电脑端正在拉取本地天气" : "接上电脑后自动同步天气");
+        set_text_if(s_clock_temp, "--°");
+        set_text_if(s_clock_desc, link_ok ? "天气获取中" : "等待 PC 连接");
+        set_text_if(s_clock_place, link_ok ? "电脑端正在拉取本地天气" : "接上电脑后自动同步天气");
     }
 
     if (!snap.usage_date.empty()) {
@@ -1234,20 +1404,36 @@ static void render_clock(const VibeSnapshot &snap, bool link_ok)
         snprintf(buf, sizeof(buf), "%s  今日 %llu Token · %llu 次调用",
                  snap.usage_date.c_str(), (unsigned long long)snap.tokens,
                  (unsigned long long)snap.calls);
-        lv_label_set_text(s_clock_usage, buf);
+        set_text_if(s_clock_usage, buf);
     } else {
-        lv_label_set_text(s_clock_usage, "今日用量同步中");
+        set_text_if(s_clock_usage, "今日用量同步中");
+    }
+}
+
+/* 相册层：有新照片就换图，没照片就回到纯色时钟页 */
+static void apply_photo(void)
+{
+    const lv_img_dsc_t *dsc = vibe_photo_dsc();
+    if (!s_clock_photo) return;
+    if (!dsc) {
+        lv_obj_add_flag(s_clock_photo, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_clock_scrim, LV_OBJ_FLAG_HIDDEN);
+        for (int i = 0; i < 2; i++) {
+            if (s_clock_glow[i]) lv_obj_clear_flag(s_clock_glow[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    } else {
+        lv_img_set_src(s_clock_photo, dsc);
+        lv_obj_set_size(s_clock_photo, dsc->header.w, dsc->header.h);
+        lv_obj_clear_flag(s_clock_photo, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_clock_scrim, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_background(s_clock_photo);
+        for (int i = 0; i < 2; i++) {
+            if (s_clock_glow[i]) lv_obj_add_flag(s_clock_glow[i], LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }
 
 /* ---------------- 渲染：通知 ---------------- */
-static bool notice_is_new(const VibeSnapshot &snap, const VibeNotice &n)
-{
-    if (n.ts <= 0 || snap.ts <= 0) return false;
-    const int64_t age = snap.ts - n.ts;
-    return age >= -5 && age <= 180;
-}
-
 static void render_notif(const VibeSnapshot &snap, bool link_ok)
 {
     const int count = link_ok ? snap.notification_count : -1;
@@ -1357,14 +1543,56 @@ static void render_news(const VibeSnapshot &snap, bool link_ok, int64_t now)
     (void)now;
 }
 
+/* 只留字体里画得出来的字符：ASCII、常用标点、CJK 统一表意文字。
+   正文里混进来的 emoji / 罕见符号会让字号计算和排版抖得厉害，直接丢掉。 */
+static void keep_renderable(const std::string &in, std::string *out, size_t max_bytes)
+{
+    out->clear();
+    out->reserve(in.size() < max_bytes ? in.size() : max_bytes);
+    size_t i = 0;
+    while (i < in.size() && out->size() < max_bytes) {
+        const unsigned char c = (unsigned char)in[i];
+        uint32_t cp = 0;
+        int n = 0;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
+        else { i++; continue; }
+        if (i + (size_t)n > in.size()) break;
+        bool ok = true;
+        for (int k = 1; k < n; k++) {
+            const unsigned char cc = (unsigned char)in[i + k];
+            if ((cc & 0xC0) != 0x80) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok) { i++; continue; }
+        i += (size_t)n;
+        const bool keep = (cp < 0x80)
+                          || (cp >= 0x4E00 && cp <= 0x9FFF)   // 汉字
+                          || (cp >= 0x3000 && cp <= 0x303F)   // 、。《》
+                          || (cp >= 0xFF00 && cp <= 0xFFEF)   // 全角
+                          || (cp >= 0x2010 && cp <= 0x203A)   // —‘’“”…
+                          || (cp >= 0x2460 && cp <= 0x24FF)   // ①②
+                          || cp == 0x00B0 || cp == 0x00B7 || cp == 0x2103;
+        if (keep) out->append(in, i - (size_t)n, (size_t)n);
+    }
+}
+
 static void render_detail(const VibeNewsDetail &d)
 {
-    lv_label_set_text(s_detail_title, d.title.c_str());
+    static std::string safe_title;
+    static std::string safe_body;
+    keep_renderable(d.title, &safe_title, 160);
+    keep_renderable(d.body.empty() ? std::string("这条资讯没有正文。") : d.body,
+                    &safe_body, 2400);
+    lv_label_set_text(s_detail_title, safe_title.c_str());
     char meta[128];
     snprintf(meta, sizeof(meta), "%s · %s · %s", d.cat.c_str(), d.source.c_str(),
              ago_text(d.ts, (int64_t)time(nullptr)).c_str());
     lv_label_set_text(s_detail_meta, meta);
-    lv_label_set_text(s_detail_body, d.body.empty() ? "这条资讯没有正文。" : d.body.c_str());
+    lv_label_set_text(s_detail_body, safe_body.c_str());
+    detail_relayout();
     lv_obj_scroll_to_y(s_detail_scroll, 0, LV_ANIM_OFF);
 }
 
@@ -1378,7 +1606,7 @@ static void render_settings(const VibeSnapshot &snap, bool link_ok, uint32_t fra
                               (unsigned long long)total, (unsigned long long)free_mb);
         lv_obj_set_style_text_color(s_set_sd, lv_color_hex(C_GREEN), 0);
     } else {
-        lv_label_set_text(s_set_sd, "未检测到卡（插入后重启即可）");
+        lv_label_set_text(s_set_sd, "未检测到卡（需 FAT32，可点右侧格式化）");
         lv_obj_set_style_text_color(s_set_sd, lv_color_hex(C_DIM), 0);
     }
 
@@ -1455,13 +1683,23 @@ static void render_offline(bool show, uint32_t packets)
 /* ---------------- 刷新 ---------------- */
 void vibe_ui_refresh(void)
 {
-    VibeSnapshot snap;
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+
     int64_t last_rx_ms = 0;
     uint32_t packets = 0;
-    vibe_bus_get(&snap, &last_rx_ms, &packets);
-
-    const int64_t now_ms = esp_timer_get_time() / 1000;
+    vibe_bus_meta(&last_rx_ms, &packets);
     const bool link_ok = (last_rx_ms > 0) && (now_ms - last_rx_ms < 3000);
+
+    bool dirty = (s_sig_hash == 0);       // show_page / 操作之后强制重画一帧
+
+    /* 只有真的来了新报文才整份拷贝快照；其余 199ms/秒的循环只做几次比较 */
+    if (!s_snap_valid || packets != s_last_packets) {
+        vibe_bus_get(&s_cached, nullptr, nullptr);
+        s_last_packets = packets;
+        s_snap_valid = true;
+        dirty = true;
+    }
+    const VibeSnapshot &snap = s_cached;
 
     if (snap.agents.empty()) {
         s_focus_idx = 0;
@@ -1469,23 +1707,54 @@ void vibe_ui_refresh(void)
         s_focus_idx = 0;
     }
 
-    /* 状态栏：秒级 */
+    /* 顶栏时钟：500ms 读一次 RTC，跳字才动；时钟页顺带把秒刷掉 */
     static int64_t last_clock_ms = 0;
-    static int64_t last_batt_ms = 0;
-    bool clock_changed = false;
-    if (now_ms - last_clock_ms > 400) {
-        char prev[8];
-        memcpy(prev, s_last_clock, sizeof(prev));
-        vibe_board_clock(s_last_clock, sizeof(s_last_clock));
-        clock_changed = (strcmp(prev, s_last_clock) != 0);
+    if (now_ms - last_clock_ms >= 500) {
         last_clock_ms = now_ms;
+        struct tm tm_now = {};
+        if (vibe_board_datetime(&tm_now)) {
+            char hhmm[8];
+            snprintf(hhmm, sizeof(hhmm), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+            if (strcmp(hhmm, s_last_hhmm) != 0) {
+                memcpy(s_last_hhmm, hhmm, sizeof(hhmm));
+                memcpy(s_last_clock, hhmm, sizeof(hhmm));
+                set_text_if(s_lbl_clock, hhmm);
+                if (s_page == PAGE_CLOCK) set_text_if(s_clock_hhmm, hhmm);
+                dirty = true;
+            }
+            if (s_page == PAGE_CLOCK) {
+                char ss[4];
+                snprintf(ss, sizeof(ss), "%02d", tm_now.tm_sec);
+                set_text_if(s_clock_ss, ss);
+            }
+        }
     }
+
+    /* 电量：5 秒一次，变了才重画 */
+    static int64_t last_batt_ms = 0;
     if (now_ms - last_batt_ms > 5000) {
-        bool chg = false;
-        s_last_batt = vibe_board_battery(&chg);
-        s_last_chg = chg;
         last_batt_ms = now_ms;
-        s_last_sig.clear();
+        bool chg = false;
+        const int batt = vibe_board_battery(&chg);
+        if (batt != s_last_batt || chg != s_last_chg) {
+            s_last_batt = batt;
+            s_last_chg = chg;
+            dirty = true;
+        }
+    }
+
+    /* 相册换图 */
+    const uint32_t photo_seq = vibe_photo_seq();
+    if (photo_seq != s_last_photo_seq) {
+        s_last_photo_seq = photo_seq;
+        apply_photo();
+        dirty = true;
+    }
+
+    /* 电脑端要求切页 */
+    const int req_page = vibe_link_take_page();
+    if (req_page >= 0 && req_page < PAGE_COUNT) {
+        show_page(req_page);
     }
 
     /* BOOT 键：短按切页 / 长按回看板并消警 */
@@ -1502,9 +1771,7 @@ void vibe_ui_refresh(void)
             toast("已回到看板");
         }
     } else if (pressed_at) {
-        if (!long_press) {
-            show_page((s_page + 1) % PAGE_COUNT);
-        }
+        if (!long_press) show_page((s_page + 1) % PAGE_COUNT);
         pressed_at = 0;
         long_press = false;
     }
@@ -1516,7 +1783,8 @@ void vibe_ui_refresh(void)
         detail.id == s_wait_detail_id && detail_ms >= s_detail_req_ms) {
         render_detail(detail);
         s_wait_detail_id = 0;
-        s_last_sig.clear();
+        dirty = true;
+        ui_mark_dirty();
     }
 
     /* Toast 超时 */
@@ -1525,67 +1793,106 @@ void vibe_ui_refresh(void)
         lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
     }
 
-    /* 签名：只在内容变化时重绘 */
-    std::string sig;
-    sig.reserve(1024);
-    sig += std::to_string(s_page);
-    sig += s_detail_page && !lv_obj_has_flag(s_detail_page, LV_OBJ_FLAG_HIDDEN) ? "|D1" : "|D0";
-    sig += link_ok ? "L1" : "L0";
-    sig += "|";
-    sig += s_last_clock;
-    sig += "|" + std::to_string(s_last_batt) + (s_last_chg ? "C" : "-");
-    sig += "|" + std::to_string(snap.tokens) + "/" + std::to_string(snap.calls) +
-           "/" + snap.usage_date;
-    sig += "|" + std::to_string(snap.notification_count) + "/" +
-           std::to_string(snap.notification_unread);
-    sig += "|" + std::to_string(snap.weather.ok ? snap.weather.temp : -99) +
-           snap.weather.desc + snap.weather.wind + snap.weather.city;
+    /* 升级遮罩 */
+    const bool ota_on = vibe_ota_active();
+    static bool ota_was_on = false;
+    if (ota_on != ota_was_on) {
+        ota_was_on = ota_on;
+        if (ota_on) {
+            lv_obj_clear_flag(s_ota_mask, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(s_ota_mask);
+        } else {
+            lv_obj_add_flag(s_ota_mask, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (ota_on) {
+        const int pct = vibe_ota_progress();
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d%%", pct);
+        set_text_if(s_ota_pct, buf);
+        lv_obj_set_width(s_ota_bar, (W - 120) * (pct < 3 ? 3 : pct) / 100);
+        lv_refr_now(NULL);          // 写 flash 期间也要让进度条动
+    }
+
+    if (!dirty) return;
+
+    /* 内容指纹：拼字符串太费，用 FNV-1a 滚一遍，相同就整帧跳过 */
+    uint64_t h = 1469598103934665603ULL;
+    h = fnv_int(h, s_page);
+    h = fnv_int(h, s_focus_idx);
+    h = fnv_int(h, link_ok ? 1 : 0);
+    h = fnv_int(h, s_last_batt);
+    h = fnv_int(h, s_last_chg ? 1 : 0);
+    h = fnv_str(h, s_last_hhmm);
+    h = fnv_int(h, snap.ts);
+    h = fnv_int(h, (long long)snap.tokens);
+    h = fnv_int(h, (long long)snap.calls);
+    h = fnv_str(h, snap.usage_date);
+    h = fnv_int(h, snap.notification_count);
+    h = fnv_int(h, snap.notification_unread);
+    h = fnv_int(h, snap.weather.ok ? snap.weather.temp : -99);
+    h = fnv_int(h, snap.weather.hum);
+    h = fnv_str(h, snap.weather.desc);
+    h = fnv_str(h, snap.weather.wind);
+    h = fnv_str(h, snap.weather.city);
     for (const auto &n : snap.notifications) {
-        sig += "\x1f" + n.app + "\x1f" + n.title + "\x1f" + n.body + "\x1f" + std::to_string(n.ts);
+        h = fnv_str(h, n.app);  h = fnv_str(h, n.title);
+        h = fnv_str(h, n.body); h = fnv_int(h, (long long)n.ts);
     }
     for (const auto &n : snap.news) {
-        sig += "\x1e" + std::to_string(n.id) + "\x1f" + n.title + n.cat + n.source;
+        h = fnv_int(h, n.id);   h = fnv_str(h, n.title);
+        h = fnv_str(h, n.cat);  h = fnv_str(h, n.source);
     }
-    sig += "|" + std::to_string(s_focus_idx);
     for (const auto &a : snap.agents) {
-        sig += a.id + "\x1f" + a.name + "\x1f" + a.project + "\x1f" + a.meta + "\x1f" +
-               a.action + "\x1f" + a.model + "\x1f" + vibe_status_id(a.status) + "\x1d";
+        h = fnv_str(h, a.id);     h = fnv_str(h, a.name);
+        h = fnv_str(h, a.project); h = fnv_str(h, a.meta);
+        h = fnv_str(h, a.action); h = fnv_str(h, a.model);
+        h = fnv_int(h, (int)a.status);
     }
 
     const std::string nk = needy_key(snap);
     const bool alert_show = link_ok && !nk.empty() && nk != s_muted_key;
-    sig += alert_show ? "A1" : "A0";
+    h = fnv_int(h, alert_show ? 1 : 0);
+    h = fnv_int(h, (s_detail_page && !lv_obj_has_flag(s_detail_page, LV_OBJ_FLAG_HIDDEN)) ? 1 : 0);
+    h = fnv_int(h, photo_seq);
 
-    /* 时钟页每秒都要动，单独放行 */
-    if (s_page == PAGE_CLOCK && clock_changed) {
-        struct tm tm_now = {};
-        if (vibe_board_datetime(&tm_now)) {
-            lv_label_set_text_fmt(s_clock_ss, "%02d", tm_now.tm_sec);
-            lv_label_set_text_fmt(s_clock_hhmm, "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
-        }
-    }
-
-    if (sig == s_last_sig) {
-        if (link_ok && !lv_obj_has_flag(s_alert, LV_OBJ_FLAG_HIDDEN) && !alert_show) {
+    if (h == s_sig_hash) {
+        if (link_ok && !alert_show && !lv_obj_has_flag(s_alert, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_add_flag(s_alert, LV_OBJ_FLAG_HIDDEN);
         }
         return;
     }
-    s_last_sig = sig;
+    s_sig_hash = h;
     s_last_frames = packets;
 
     render_status(link_ok, s_last_chg, s_last_batt, s_last_clock);
-    render_cards(snap);
-    render_focus(snap);
-    render_clock(snap, link_ok);
-    render_notif(snap, link_ok);
-    render_news(snap, link_ok, snap.ts);
-    render_settings(snap, link_ok, packets);
+
+    /* 只画当前这一页：隐藏页面的控件改了也看不见，白花 CPU */
+    switch (s_page) {
+        case PAGE_DASH:
+            render_cards(snap);
+            render_focus(snap);
+            break;
+        case PAGE_CLOCK:
+            render_clock(snap, link_ok);
+            break;
+        case PAGE_NOTIF:
+            render_notif(snap, link_ok);
+            break;
+        case PAGE_NEWS:
+            render_news(snap, link_ok, snap.ts);
+            break;
+        default:
+            render_settings(snap, link_ok, packets);
+            break;
+    }
+
     render_alert(snap, alert_show);
     render_offline(!link_ok && !snap.ts, packets);
 
     if (!lv_obj_has_flag(s_toast, LV_OBJ_FLAG_HIDDEN)) lv_obj_move_foreground(s_toast);
     if (!lv_obj_has_flag(s_alert, LV_OBJ_FLAG_HIDDEN)) lv_obj_move_foreground(s_alert);
+    if (!lv_obj_has_flag(s_ota_mask, LV_OBJ_FLAG_HIDDEN)) lv_obj_move_foreground(s_ota_mask);
 
     if (!s_booted) {
         s_booted = true;
@@ -1614,10 +1921,33 @@ void vibe_ui_init(void)
     build_toast();
     build_alert();
     build_offline();
+    build_ota_mask();
 
+    {
+        lv_mem_monitor_t mon;
+        lv_mem_monitor(&mon);
+        ESP_LOGI(TAG, "内部内存 空闲%uKB 最大块%uKB",
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+        ESP_LOGI(TAG, "LVGL 内存 总%u 已用%u 空闲%u 最大块%u 碎片%u%%",
+                 (unsigned)mon.total_size,
+                 (unsigned)(mon.total_size - mon.free_size),
+                 (unsigned)mon.free_size, (unsigned)mon.free_biggest_size,
+                 (unsigned)mon.frag_pct);
+    }
     show_page(PAGE_DASH);
 
-    lv_timer_create([](lv_timer_t *) { vibe_ui_refresh(); }, 200, NULL);
+    lv_timer_create([](lv_timer_t *) {
+        static int64_t last_us;
+        const int64_t t0 = esp_timer_get_time();
+        if (last_us && t0 - last_us > 600000) {
+            ESP_LOGW(TAG, "UI 迟滞 %lld ms（LVGL 上一轮太慢）", (t0 - last_us) / 1000);
+        }
+        vibe_ui_refresh();
+        const int64_t used = esp_timer_get_time() - t0;
+        if (used > 120000) ESP_LOGW(TAG, "refresh 耗时 %lld ms", used / 1000);
+        last_us = t0;
+    }, 200, NULL);
 
     // 上电先画待连接页，再点亮背光，避免面板残留
     render_offline(true, 0);

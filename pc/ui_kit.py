@@ -428,6 +428,190 @@ class Segmented(tk.Canvas):
         self._draw()
 
 
+# ---------------------------------------------------------------- 输入框
+
+class Field(tk.Canvas):
+    """圆角单行输入框（Fluent 风格的 Entry 外壳）。"""
+
+    def __init__(self, parent, theme, value="", width=150, height=30,
+                 size=9, placeholder="", command=None):
+        self.theme = theme
+        self._fw = dp(width)
+        self._fh = dp(height)
+        self._ph = placeholder
+        self._cmd = command
+        self._focus = False
+        self._enabled = True
+        self._bgp = parent_bg(parent, theme.card)
+        super().__init__(parent, width=self._fw, height=self._fh, bg=self._bgp,
+                         highlightthickness=0, bd=0)
+        self.entry = tk.Entry(self, bg=theme.card_alt, fg=theme.text,
+                              insertbackground=theme.text, relief="flat", bd=0,
+                              highlightthickness=0, font=font(size),
+                              disabledbackground=theme.card_alt,
+                              disabledforeground=theme.text3)
+        self._fwin = self.create_window(dp(10), self._fh / 2, anchor="w",
+                                       window=self.entry,
+                                       width=max(10, self._fw - dp(20)),
+                                       height=max(10, self._fh - dp(12)))
+        self._ph_on = False
+        if value:
+            self.entry.insert(0, value)
+        elif placeholder:
+            self._show_ph()
+        self.entry.bind("<FocusIn>", self._on_focus_in)
+        self.entry.bind("<FocusOut>", self._on_focus_out)
+        self.entry.bind("<Return>", self._on_return)
+        self.entry.bind("<Button-1>", lambda e: self.entry.focus_set(), add="+")
+        self.bind("<Button-1>", lambda e: self.entry.focus_set() if self._enabled else None)
+        self._draw()
+
+    # -- 占位提示 ------------------------------------------------------
+    def _show_ph(self):
+        if not self._ph or self.entry.get():
+            return
+        self._ph_on = True
+        self.entry.configure(fg=self.theme.text3)
+        self.entry.insert(0, self._ph)
+
+    def _clear_ph(self):
+        if self._ph_on:
+            self._ph_on = False
+            self.entry.delete(0, "end")
+            self.entry.configure(fg=self.theme.text)
+
+    # -- 值 ------------------------------------------------------------
+    def get(self):
+        return "" if self._ph_on else self.entry.get().strip()
+
+    def set(self, value):
+        self._clear_ph()
+        self.entry.delete(0, "end")
+        if value not in (None, ""):
+            self.entry.insert(0, str(value))
+        elif self._ph:
+            self._show_ph()
+
+    def set_enabled(self, on):
+        self._enabled = bool(on)
+        self.entry.configure(state="normal" if on else "disabled")
+        self._draw()
+
+    # -- 绘制 ----------------------------------------------------------
+    def _draw(self):
+        self.delete("box")
+        t = self.theme
+        fill = t.card_alt if self._enabled else t.card
+        edge = t.accent if self._focus else t.border
+        rounded_rect(self, 0.5, 0.5, self._fw - 0.5, self._fh - 0.5, dp(6),
+                     fill=fill, outline=edge, width=1, tags="box")
+        self.tag_lower("box")
+        self.entry.configure(bg=fill,
+                             fg=(t.text if self._enabled else t.text3)
+                             if not self._ph_on else t.text3)
+
+    def _on_focus_in(self, _):
+        self._focus = True
+        self._clear_ph()
+        self._draw()
+
+    def _on_focus_out(self, _):
+        self._focus = False
+        self._show_ph()
+        self._draw()
+
+    def _on_return(self, _):
+        if self._cmd:
+            self._cmd(self.get())
+        self.entry.selection_clear()
+
+
+# ---------------------------------------------------------------- 下拉选择
+
+class Select(tk.Canvas):
+    """点开是原生菜单的下拉框，样式跟主题走。"""
+
+    def __init__(self, parent, theme, options, value=None, command=None,
+                 width=150, height=30, size=9):
+        self.theme = theme
+        self.options = [str(o) for o in options]
+        self.value = value if value is not None else (self.options[0] if self.options else "")
+        self._cmd = command
+        self._fw = dp(width)
+        self._fh = dp(height)
+        self._font = font(size)
+        self._fhover = False
+        self._bgp = parent_bg(parent, theme.card)
+        super().__init__(parent, width=self._fw, height=self._fh, bg=self._bgp,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.bind("<Enter>", lambda e: (setattr(self, "_hover", True), self._draw()))
+        self.bind("<Leave>", lambda e: (setattr(self, "_hover", False), self._draw()))
+        self.bind("<Button-1>", self._open)
+        self._draw()
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        if value in self.options:
+            self.value = value
+        elif value:
+            self.options.append(str(value))
+            self.value = str(value)
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        t = self.theme
+        rounded_rect(self, 0.5, 0.5, self._fw - 0.5, self._fh - 0.5, dp(6),
+                     fill=t.hover if self._fhover else t.card_alt,
+                     outline=t.border, width=1)
+        label = ellipsize_text(self._font, self.value, self._fw - dp(34))
+        self.create_text(dp(10), self._fh / 2 + 1, anchor="w", text=label,
+                         fill=t.text, font=self._font)
+        cx, cy = self._fw - dp(14), self._fh / 2 - dp(1)
+        self.create_line(cx - dp(4), cy, cx, cy + dp(4), fill=t.text2, width=dp(1.4))
+        self.create_line(cx, cy + dp(4), cx + dp(4), cy, fill=t.text2, width=dp(1.4))
+
+    def _open(self, _):
+        if not self.options:
+            return
+        t = self.theme
+        menu = tk.Menu(self, tearoff=0, bg=t.card, fg=t.text, bd=0,
+                       activebackground=t.hover, activeforeground=t.text,
+                       font=self._font, relief="flat")
+        for opt in self.options:
+            menu.add_command(label=opt,
+                             command=lambda o=opt: self._pick(o))
+        try:
+            menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self._fh + dp(2))
+        finally:
+            menu.grab_release()
+
+    def _pick(self, value):
+        if value == self.value:
+            return
+        self.value = value
+        self._draw()
+        if self._cmd:
+            self._cmd(value)
+
+
+def ellipsize_text(fnt, text, width):
+    """按像素宽度截断，超了补省略号。"""
+    f = tkfont.Font(font=fnt)
+    if f.measure(text) <= width:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if f.measure(text[:mid] + "…") <= width:
+            lo = mid + 1
+        else:
+            hi = mid
+    return text[: max(0, lo - 1)] + "…"
+
+
 # ---------------------------------------------------------------- 滚动区
 
 class ScrollArea(tk.Frame):

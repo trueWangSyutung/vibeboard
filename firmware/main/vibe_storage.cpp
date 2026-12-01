@@ -21,7 +21,7 @@ static sdmmc_card_t *s_card;
 static int64_t s_saved_at;
 static int s_saved_day;
 
-bool vibe_storage_mount(void)
+static esp_err_t mount_card(bool format_if_needed)
 {
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
@@ -31,10 +31,31 @@ bool vibe_storage_mount(void)
     slot.d0 = GPIO_NUM_9;
     slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
     esp_vfs_fat_sdmmc_mount_config_t config = {};
+    config.format_if_mount_failed = format_if_needed;
     config.max_files = 3;
+    config.allocation_unit_size = 16 * 1024;
     esp_err_t err = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &config, &s_card);
-    if (err != ESP_OK) ESP_LOGI(TAG, "SD 卡不可用: %s", esp_err_to_name(err));
-    return err == ESP_OK;
+    if (err != ESP_OK) {
+        s_card = nullptr;
+        ESP_LOGW(TAG, "SD 卡挂载失败: %s（0x%x）%s", esp_err_to_name(err), err,
+                 format_if_needed ? "" : "，可到设置页格式化");
+    } else {
+        ESP_LOGI(TAG, "SD 卡已挂载: %s", s_card->cid.name);
+    }
+    return err;
+}
+
+bool vibe_storage_mount(void)
+{
+    if (s_card) return true;
+    return mount_card(false) == ESP_OK;
+}
+
+bool vibe_storage_format(void)
+{
+    if (s_card) return true;
+    // 只有在用户明确点了“格式化”时才走这条路：会清空整张卡
+    return mount_card(true) == ESP_OK;
 }
 
 bool vibe_storage_ready(void)
