@@ -24,11 +24,14 @@ jobs:
         include:
           - os: windows-latest
             name: windows-x64
-          - os: ubuntu-22.04
+          # ubuntu-22.04 已于 2026-09-17 进入弃用、2027-04-17 移除，改用 24.04
+          - os: ubuntu-24.04
             name: linux-x64
-          - os: macos-14
+          # macos-14 已于 2026-11-02 退役、macos-13 已于 2025-12-04 退役，
+          # 现在 arm64 用 macos-15，Intel 只剩 macos-15-intel（支持到 2027 年 8 月）
+          - os: macos-15
             name: macos-arm64
-          - os: macos-13
+          - os: macos-15-intel
             name: macos-x64
     steps:
       - uses: actions/checkout@v4
