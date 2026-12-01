@@ -27,7 +27,7 @@ CACHE_DIR = Path(tempfile.gettempdir()) / "VibeBoardNotify"
 
 MAX_ITEMS = 60          # 缓存多少条
 POLL_INTERVAL = 2.5     # 秒
-DEVICE_ITEMS = 4        # 小屏只显示最近 4 条
+DEVICE_ITEMS = 8        # 通知页可滚动，最多下发 8 条
 
 # 常见应用的显示名（键是 AUMID 去掉 !App 和发布者哈希后的前缀）
 APP_ALIAS = {
@@ -350,6 +350,7 @@ class NotifyCenter:
             if not self.ok:
                 return None
             items = []
+            unread = 0
             for e in self.items[:DEVICE_ITEMS]:
                 app = _clean(e["app"], 30)
                 if not app:
@@ -358,10 +359,15 @@ class NotifyCenter:
                 # 有些应用把标题写成自己的名字（比如邮件客户端），去掉避免和小屏上的应用名重复
                 if title.strip().lower() == app.strip().lower():
                     title = ""
+                ts = int(e.get("ts") or 0)
+                if ts > int(self.read_ts):
+                    unread += 1
                 items.append({"app": app, "title": title,
-                              "body": _clean(e["body"], 70),
-                              "ts": int(e.get("ts") or 0)})
-            return {"count": min(self.count, 9999), "items": items}
+                              "body": _clean(e["body"], 70), "ts": ts})
+            # 未读数要按整张通知列表算，不能只看设备上这几条
+            total_unread = sum(1 for e in self.items if int(e.get("ts") or 0) > int(self.read_ts))
+            return {"count": min(self.count, 9999), "unread": min(total_unread, 999),
+                    "items": items}
 
     def mark_read(self):
         self.read_ts = time.time()

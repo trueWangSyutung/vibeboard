@@ -18,9 +18,9 @@ from collections import deque
 from pathlib import Path
 from notify_center import read_notifications
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_AGENTS = 12
-MAX_LINE = 4096
+MAX_LINE = 6144          # 设备端 VIBE_MAX_LINE 同步放大；多页协议要带新闻标题
 ESP_VID = 0x303A
 
 IDLE, WORKING, NEEDS_YOU, ERROR, DONE = "idle", "working", "needs_you", "error", "done"
@@ -516,29 +516,49 @@ class SerialLink:
         return bool(self.ser) or self.fd is not None
 
 
-def build_frame(agents, quota, usage=None, notifications=None):
+def build_frame(agents, quota, usage=None, notifications=None, extra=None):
+    """一帧状态快照。extra 里是时钟 / 天气 / 新闻列表这些页面数据。"""
     payload = {"v": PROTOCOL_VERSION, "ts": int(time.time()),
                "agents": list(agents), "quota": quota}
     if usage:
         payload["usage"] = usage
     if notifications is not None:
         payload["notifications"] = notifications
-    while True:
-        data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        if len(data) <= MAX_LINE or not payload["agents"]:
-            return data
-        payload["agents"].pop()
+    if extra:
+        for key, value in extra.items():
+            if value:
+                payload[key] = value
+
+    def encode():
+        return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+    data = encode()
+    # 超长先砍资讯，再砍通知，最后才动 Agent 卡片——看板是主页面
+    while len(data) > MAX_LINE:
+        if payload.get("news", {}).get("items"):
+            payload["news"]["items"].pop()
+        elif payload.get("notifications", {}).get("items"):
+            payload["notifications"]["items"].pop()
+        elif payload["agents"]:
+            payload["agents"].pop()
+        else:
+            break
+        data = encode()
+    return data
 
 
 class DeviceLink(threading.Thread):
     """后台把快照推给屏幕。状态变化通过回调通知界面。"""
 
-    def __init__(self, store, interval=1.0, on_state=None):
+    def __init__(self, store, interval=1.0, on_state=None, frame_builder=None):
         super().__init__(daemon=True)
         self.store = store
         self.interval = interval
         self.on_state = on_state
+        self.frame_builder = frame_builder      # () -> (bytes, timeout_flag) 或 None
+        self.on_command = None                  # (dict) -> None，设备上行的操作
         self._stop = threading.Event()
+        self._write_lock = threading.Lock()
         self.link = SerialLink()
         self.state = "off"          # off / connected / error
         self.error = ""
@@ -557,19 +577,20 @@ class DeviceLink(threading.Thread):
                     self.link.close()
                     self.link.open()
 
-                agents, quota = self.store.snapshot()
-                self.link.write(build_frame(agents, quota, self.store.usage(), read_notifications()))
+                data = None
+                if self.frame_builder:
+                    data = self.frame_builder()
+                if data is None:
+                    agents, quota = self.store.snapshot()
+                    data = build_frame(agents, quota, self.store.usage(), read_notifications())
+                self.send_frame(data)
                 self.frames += 1
                 if self.state != "connected":
                     self.state = "connected"
                     self.error = ""
                     self._emit()
                 for line in self.link.read_lines():
-                    if self.on_log:
-                        try:
-                            self.on_log(line)
-                        except Exception:
-                            pass
+                    self._handle_line(line)
                 self._stop.wait(self.interval)
             except Exception as e:
                 self.link.close()
@@ -579,6 +600,40 @@ class DeviceLink(threading.Thread):
                     self.error = str(e)
                     self._emit()
                 self._stop.wait(2.0)
+
+    def send_frame(self, data):
+        """线程安全地写一行（快照和按需响应可能来自不同线程）。"""
+        if not data:
+            return False
+        with self._write_lock:
+            self.link.write(data)
+        return True
+
+    def send_json(self, obj):
+        try:
+            return self.send_frame((json.dumps(obj, ensure_ascii=False,
+                                               separators=(",", ":")) + "\n").encode("utf-8"))
+        except Exception:
+            return False
+
+    def _handle_line(self, line):
+        if line.startswith("{"):
+            try:
+                cmd = json.loads(line)
+            except Exception:
+                cmd = None
+            if isinstance(cmd, dict):
+                if self.on_command:
+                    try:
+                        self.on_command(cmd)
+                    except Exception:
+                        log.debug("处理设备命令失败", exc_info=True)
+                return
+        if self.on_log:
+            try:
+                self.on_log(line)
+            except Exception:
+                pass
 
     def _emit(self):
         if self.on_state:

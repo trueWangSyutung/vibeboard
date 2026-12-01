@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <time.h>
 #include "esp_err.h"
 #include "lvgl.h"
 
@@ -17,6 +18,13 @@ void vibe_board_init(void);
 
 // 读取 RTC 时间，格式 "HH:MM"；时间无效时返回 false
 bool vibe_board_clock(char *out, size_t len);
+
+// 取本地时间（含秒），未校准 PC 时间时返回 false
+bool vibe_board_datetime(struct tm *out);
+
+// 设备偏好（NVS）：开关类设置，掉电保留
+int  vibe_pref_get(const char *key, int def);
+void vibe_pref_set(const char *key, int value);
 
 // 电池电量（0-100），无电池返回 -1
 int  vibe_board_battery(bool *charging);

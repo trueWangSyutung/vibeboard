@@ -15,6 +15,7 @@
 #include "esp_lcd_panel_ops.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "sdkconfig.h"
 #include "bsp_touch.h"
 #include "bsp_i2c.h"
@@ -80,9 +81,14 @@ void bsp_touch_read(void)
     esp_err_t err = touch_read_raw(data, g_single_point);
     if (err != ESP_OK || !touch_frame_valid(data, g_single_point)) {
 #if CONFIG_VIBE_TP_DEBUG
+        // 空闲时驱动会周期性读不到有效报文，按时间节流，避免把日志刷满
         static uint32_t err_cnt;
-        if ((err_cnt++ % 20) == 0) {
-            ESP_LOGW(TAG, "读触摸失败: %s（累计 %u 次）",
+        static int64_t last_log_us;
+        err_cnt++;
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - last_log_us > 60 * 1000 * 1000LL) {
+            last_log_us = now_us;
+            ESP_LOGW(TAG, "读触摸失败: %s（累计 %u 次，节流 60s）",
                      err == ESP_OK ? "无效报文" : esp_err_to_name(err), (unsigned)err_cnt);
         }
 #endif

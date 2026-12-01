@@ -2,6 +2,7 @@
 #include "vibe_board.h"
 #include "vibe_storage.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -27,6 +28,8 @@ static const char *TAG = "vibe.link";
 
 static SemaphoreHandle_t s_mutex;
 static VibeSnapshot      s_snap;
+static VibeNewsDetail    s_detail;
+static int64_t           s_detail_us;
 static int64_t           s_last_rx_us;   // 单调时钟，微秒
 static uint32_t          s_packets;
 static bool              s_started;
@@ -55,6 +58,63 @@ bool vibe_bus_get(VibeSnapshot *out, int64_t *last_rx_ms, uint32_t *packets)
     return ok;
 }
 
+bool vibe_bus_detail(VibeNewsDetail *out, int64_t *at_ms)
+{
+    if (!s_mutex) return false;
+    bool ok = false;
+    if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (out && s_detail.valid) {
+            *out = s_detail;
+            ok = true;
+        }
+        if (at_ms) *at_ms = s_detail_us / 1000;
+        xSemaphoreGive(s_mutex);
+    }
+    return ok;
+}
+
+static void store_detail(VibeNewsDetail &&detail)
+{
+    if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_detail = std::move(detail);
+        s_detail_us = esp_timer_get_time();
+        xSemaphoreGive(s_mutex);
+    }
+}
+
+bool vibe_link_send(const char *json)
+{
+    if (!json || !*json) return false;
+    size_t len = strlen(json);
+    char buf[VIBE_MAX_LINE + 8];
+    if (len + 1 >= sizeof(buf)) len = sizeof(buf) - 2;
+    memcpy(buf, json, len);
+    buf[len++] = '\n';
+#if CONFIG_VIBE_LINK_UART0
+    return uart_write_bytes(UART_NUM_0, buf, len) == (int)len;
+#else
+    return usb_serial_jtag_write_bytes((const uint8_t *)buf, len, pdMS_TO_TICKS(100)) == (int)len;
+#endif
+}
+
+void vibe_link_cmd(const char *key, int id)
+{
+    char buf[96];
+    if (id >= 0) {
+        snprintf(buf, sizeof(buf), "{\"ev\":\"cmd\",\"k\":\"%s\",\"id\":%d}", key, id);
+    } else {
+        snprintf(buf, sizeof(buf), "{\"ev\":\"cmd\",\"k\":\"%s\"}", key);
+    }
+    vibe_link_send(buf);
+}
+
+void vibe_link_ack(const char *id)
+{
+    char buf[96];
+    snprintf(buf, sizeof(buf), "{\"ev\":\"ack\",\"id\":\"%s\"}", id ? id : "");
+    vibe_link_send(buf);
+}
+
 bool vibe_link_alive(void)
 {
     if (!s_mutex) return false;
@@ -79,6 +139,12 @@ static void feed_bytes(const char *data, int len, char *line, size_t *line_len)
                 line[--n] = '\0';
             }
             if (n < 2 || line[0] != '{') continue;   // 忽略空行/日志
+            VibeNewsDetail detail;
+            if (vibe_parse_detail(line, n, &detail)) {
+                ESP_LOGI(TAG, "资讯正文 #%d 已到达（%u 字节）", detail.id, (unsigned)detail.body.size());
+                store_detail(std::move(detail));
+                continue;
+            }
             VibeSnapshot snap;
             if (vibe_parse_snapshot(line, n, &snap)) {
                 vibe_board_sync_rtc(snap.ts);
@@ -184,5 +250,6 @@ esp_err_t vibe_link_start(void)
     if (ok != pdPASS) return ESP_ERR_NO_MEM;
 
     s_started = true;
+    vibe_link_send("{\"ev\":\"ready\",\"fw\":\"1.4.0\"}");
     return ESP_OK;
 }

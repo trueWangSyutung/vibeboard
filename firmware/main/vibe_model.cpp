@@ -56,13 +56,17 @@ bool vibe_parse_snapshot(const char *json, size_t len, VibeSnapshot *out)
     }
     const cJSON *notifications = cJSON_GetObjectItemCaseSensitive(root, "notifications");
     const cJSON *count = cJSON_GetObjectItemCaseSensitive(notifications, "count");
+    const cJSON *unread = cJSON_GetObjectItemCaseSensitive(notifications, "unread");
+    if (cJSON_IsNumber(unread) && unread->valueint > 0) {
+        snap.notification_unread = unread->valueint;
+    }
     if (cJSON_IsNumber(count) && count->valueint >= 0) {
         snap.notification_count = count->valueint;
         const cJSON *items = cJSON_GetObjectItemCaseSensitive(notifications, "items");
         if (cJSON_IsArray(items)) {
             const cJSON *item;
             cJSON_ArrayForEach(item, items) {
-                if (snap.notifications.size() >= 4) break;
+                if ((int)snap.notifications.size() >= VIBE_MAX_NOTICES) break;
                 VibeNotice notice;
                 notice.app = json_str(item, "app");
                 if (notice.app.empty()) continue;
@@ -74,6 +78,38 @@ bool vibe_parse_snapshot(const char *json, size_t len, VibeSnapshot *out)
             }
         }
     }
+
+    const cJSON *weather = cJSON_GetObjectItemCaseSensitive(root, "weather");
+    if (cJSON_IsObject(weather)) {
+        snap.weather.desc = json_str(weather, "desc");
+        snap.weather.city = json_str(weather, "city");
+        snap.weather.wind = json_str(weather, "wind");
+        const cJSON *temp = cJSON_GetObjectItemCaseSensitive(weather, "temp");
+        const cJSON *hum  = cJSON_GetObjectItemCaseSensitive(weather, "hum");
+        if (cJSON_IsNumber(temp)) snap.weather.temp = temp->valueint;
+        if (cJSON_IsNumber(hum))  snap.weather.hum  = hum->valueint;
+        snap.weather.ok = !snap.weather.desc.empty();
+    }
+
+    const cJSON *news = cJSON_GetObjectItemCaseSensitive(root, "news");
+    const cJSON *news_items = cJSON_GetObjectItemCaseSensitive(news, "items");
+    if (cJSON_IsArray(news_items)) {
+        const cJSON *item;
+        cJSON_ArrayForEach(item, news_items) {
+            if ((int)snap.news.size() >= VIBE_MAX_NEWS) break;
+            VibeNews n;
+            const cJSON *nid = cJSON_GetObjectItemCaseSensitive(item, "id");
+            if (cJSON_IsNumber(nid)) n.id = nid->valueint;
+            n.title  = json_str(item, "title");
+            n.cat    = json_str(item, "cat");
+            n.source = json_str(item, "source");
+            const cJSON *nts = cJSON_GetObjectItemCaseSensitive(item, "ts");
+            if (cJSON_IsNumber(nts)) n.ts = (int64_t)nts->valuedouble;
+            if (n.title.empty()) continue;
+            snap.news.push_back(std::move(n));
+        }
+    }
+
     if (cJSON_IsArray(agents)) {
         const cJSON *item = nullptr;
         cJSON_ArrayForEach(item, agents) {
@@ -109,6 +145,36 @@ bool vibe_parse_snapshot(const char *json, size_t len, VibeSnapshot *out)
 
     cJSON_Delete(root);
     *out = std::move(snap);
+    return true;
+}
+
+bool vibe_parse_detail(const char *json, size_t len, VibeNewsDetail *out)
+{
+    if (!json || !out) return false;
+    cJSON *root = cJSON_ParseWithLength(json, len);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    VibeNewsDetail d;
+    const std::string kind = json_str(root, "kind");
+    if (kind != "news.detail") {
+        cJSON_Delete(root);
+        return false;
+    }
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    if (cJSON_IsNumber(id)) d.id = id->valueint;
+    d.title  = json_str(root, "title");
+    d.cat    = json_str(root, "cat");
+    d.source = json_str(root, "source");
+    d.body   = json_str(root, "body");
+    const cJSON *ts = cJSON_GetObjectItemCaseSensitive(root, "ts");
+    if (cJSON_IsNumber(ts)) d.ts = (int64_t)ts->valuedouble;
+    d.valid = true;
+
+    cJSON_Delete(root);
+    *out = std::move(d);
     return true;
 }
 

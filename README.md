@@ -33,10 +33,14 @@
 
 **设备端**
 
-- 480×320 横屏，左侧 12 个智能体卡片（状态色条 + 名称 + 项目），右侧固定显示当前焦点详情
-- 顶部状态栏：USB 在线点、RTC 时间、电量（AXP2101）；底部预留额度条
-- **有人等你时全屏橙色告警**，点一下屏幕静音（本地已读，不改电脑端状态）
-- 长按 BOOT（或点状态栏「通知」）打开通知页：通知中心总数 + 最近四条
+- 480×320 横屏，五个页面用顶部 Tab 切换：**看板 / 时钟 / 通知 / 新闻 / 设置**
+- 看板：左侧 12 个智能体卡片（状态色条 + 名称 + 项目），右侧固定显示当前焦点详情
+- 时钟：96px 大时间（板上 RTC 走时，跟 PC 对时）、日期、实时天气、今日用量
+- 通知：Windows 通知滚动列表，未读橙色高亮 + Tab 角标，可一键全部已读
+- 新闻：RSS 资讯列表，点进去看正文（正文按需从电脑端取，不占常规帧）
+- 设置：屏幕亮度、新通知高亮、SD 卡 / USB 状态、固件版本、重启设备
+- **有人等你时全屏橙色告警**，点一下屏幕消警并回执电脑端
+- 顶部状态栏：USB 在线点、RTC 时间、电量（AXP2101）
 - 3 秒收不到快照 → 切到「链路断开」页，并显示触摸自检提示
 - 全 GB2312 中文字库（12/16/24px，bpp4），中文名称/项目名不会变方块
 
@@ -186,23 +190,65 @@ VibeBoard.exe --uninstall   # 取消开机自启 + 停止
 
 ---
 
-## 协议 v1
+## 界面：五个页面
 
-电脑端每秒推一行，设备端只看最后一帧：
+顶部一排 Tab，点一下就切；BOOT 键短按也能翻页，长按回到看板。
+
+| 页面 | 内容 | 数据来源 |
+|---|---|---|
+| 看板 | 左侧 Agent 卡片（状态条 + 项目）、右侧焦点详情（状态/运行/操作/模型） | 本机会话日志 |
+| 时钟 | 大号时间、日期、天气（温度/天气/城市/风向/湿度）、今日用量 | 板上 RTC + 电脑端天气 |
+| 通知 | Windows 通知列表，可滚动，未读橙色高亮，右上「全部已读」 | 直读 `wpndatabase.db` |
+| 新闻 | 资讯列表（分类/来源/时间），点进去看正文，右上「刷新」 | RSS + 按需取正文 |
+| 设置 | 屏幕亮度、新通知高亮开关、SD 卡状态、USB 链路、固件版本、重启 | 设备本地 + NVS |
+
+设备端一切内容都走 USB 串口，不连 WiFi、不装证书。
+
+---
+
+## 协议 v2
+
+电脑端每秒推一行，设备端只看最后一帧；设备上的操作再通过同一个口回传。
 
 ```json
-{"v":1,"ts":1735689600,"agents":[{"id":"codex:my-app:s-001","name":"Codex","project":"my-app","status":"needs_you","meta":"已等待 12s","action":"需要你的授权","model":"gpt-5-codex"}],"quota":{},"notifications":{"count":14,"items":[{"app":"Codex","title":"Diagnose touch controller errors","body":"固件已重新烧录，校验通过","ts":1735689501}]}}
+{"v":2,"ts":1735689600,
+ "agents":[{"id":"codex:my-app:s-001","name":"Codex","project":"my-app","status":"needs_you","meta":"已等待 12s","action":"需要你的授权","model":"gpt-5-codex"}],
+ "quota":{},"usage":{"date":"12-01","tokens":184320,"calls":96},
+ "notifications":{"count":23,"unread":2,"items":[{"app":"Codex","title":"Diagnose touch controller errors","body":"固件已重新烧录，校验通过","ts":1735689501}]},
+ "weather":{"temp":6,"desc":"晴","city":"北京","wind":"东风 1 级","hum":22},
+ "news":{"count":24,"items":[{"id":7,"title":"ESP32-S3 生态迎来新工具链","cat":"科技","source":"IT之家","ts":1735689300}]}}
 ```
 
 | 字段 | 说明 |
 |---|---|
-| `v` | 协议版本，目前 `1` |
+| `v` | 协议版本，目前 `2` |
 | `ts` | Unix 秒 |
-| `agents[]` | 最多 12 条，按优先级排好序 |
-| `agents[].status` | `idle` / `working` / `needs_you` / `error` / `done` |
-| `agents[].meta` | 卡片右上角的小字（时长、完成时间） |
-| `quota` | 平台 → 0-100，预留给额度显示 |
-| `notifications` | `{count, items[4]{app,title,body,ts}}`；没读到就不带这个字段 |
+| `agents[]` | 最多 12 条，按优先级排好序；`status` 为 `idle`/`working`/`needs_you`/`error`/`done` |
+| `usage` | 今日 Token 与工具调用次数，显示在时钟页与设置页 |
+| `notifications` | `{count, unread, items[8]{app,title,body,ts}}`；没读到就不带这个字段 |
+| `weather` | 温度、天气、城市、风向、湿度；没有就显示「天气获取中」 |
+| `news` | `{count, items[10]{id,title,cat,source,ts}}`，正文按需取 |
+
+超过 6KB 会自动先丢资讯、再丢通知、最后才丢 Agent 卡片，保证时间与状态一定送得到。
+
+### 设备 → 电脑
+
+设备上点按钮会回传一行 JSON，电脑端据此执行：
+
+```json
+{"ev":"ready","fw":"1.4.0"}                 上电握手
+{"ev":"cmd","k":"notif.read"}               通知全部已读
+{"ev":"cmd","k":"notif.clear"}              清空本地通知缓存
+{"ev":"cmd","k":"news.refresh"}             重新抓取资讯
+{"ev":"cmd","k":"news.open","id":7}         请求某条资讯正文
+{"ev":"ack","id":"codex:my-app:s-001"}      消警回执
+```
+
+电脑端收到 `news.open` 后回一帧正文（同一行协议，`kind` 区分）：
+
+```json
+{"v":2,"kind":"news.detail","id":7,"title":"…","cat":"科技","source":"IT之家","ts":1735689300,"body":"正文，最多约 2.6KB"}
+```
 
 设备端 3 秒收不到合法帧就判链路断开。换 RP2040 / STM32 也一样，电脑端一行不用改。
 
@@ -234,6 +280,7 @@ vibeboard/
     ├── service_client.py      面板用的服务客户端（接口与 Store/Hub 对齐）
     ├── agent_hub.py           会话文件发现与解析
     ├── notify_center.py       Windows 通知读取（直读 wpndatabase.db）
+    ├── feeds.py               资讯（RSS）与天气（open-meteo）
     ├── vibe_core.py           状态机 + 串口链路 + 协议组帧
     ├── vibe_gui.py            Fluent 面板（tkinter 自绘）
     ├── tray.py                系统托盘

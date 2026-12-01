@@ -34,10 +34,12 @@ from logging.handlers import RotatingFileHandler
 
 import paths
 import agent_hub
+import feeds
 import notify_center
 import vibe_core
 
-SERVICE_VERSION = "1.3.2"
+SERVICE_VERSION = "1.4.0"
+FW_VERSION = "1.4.0"
 DEFAULT_PORT = 8788
 PORT_SPAN = 12
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -249,6 +251,9 @@ class Service:
         self.hub.load()
         self.link = vibe_core.DeviceLink(self.store, interval=1.0)
         self.link.on_log = self._device_log
+        self.link.on_command = self._on_device_command
+        self.link.frame_builder = self._device_frame
+        self.feeds = feeds.default()
         self.notify = notify_center.default()
         self.port = None
         self.server = None
@@ -261,6 +266,10 @@ class Service:
     def start(self):
         self.hub.start()
         self.link.start()
+        try:
+            self.feeds.start()
+        except Exception as e:
+            log.warning("资讯抓取未启动：%s", e)
         try:
             self.notify.on_new = self._on_notification
             self.notify.start()
@@ -286,6 +295,10 @@ class Service:
             pass
         try:
             self.notify.stop()
+        except Exception:
+            pass
+        try:
+            self.feeds.stop()
         except Exception:
             pass
         log.info("服务已退出")
@@ -346,6 +359,8 @@ class Service:
                 "port": getattr(self.link.link, "port", None),
             },
             "notifications": self.notify.state(limit=12),
+            "feeds": self.feeds.state(),
+            "fw": FW_VERSION,
             "registry": self._registry,
             "service": {
                 "pid": os.getpid(), "since": self.started,
@@ -391,6 +406,65 @@ class Service:
     def _device_log(self, text):
         """设备通过 USB-Serial-JTAG 回传的日志，写进服务日志便于排障。"""
         log.info("设备 %s", text)
+
+    # -- 设备帧 --------------------------------------------------------
+    def _device_frame(self):
+        """给屏幕的一帧：状态 + 通知 + 天气 + 资讯标题。"""
+        try:
+            agents, quota = self.store.snapshot()
+            return vibe_core.build_frame(
+                agents, quota, self.store.usage(), self.notify.device(),
+                {"weather": self.feeds.weather_frame(),
+                 "news": self.feeds.snapshot()})
+        except Exception:
+            log.debug("构建设备帧失败", exc_info=True)
+            return None
+
+    def _on_device_command(self, cmd):
+        """设备上行的操作：读通知、刷新资讯、打开新闻详情、消警回执。"""
+        ev = cmd.get("ev") or cmd.get("event")
+        if ev == "ready":
+            log.info("设备就绪 fw=%s", cmd.get("fw"))
+            return
+        if ev == "bright":
+            log.info("设备亮度 %s%%", cmd.get("v"))
+            return
+        if ev == "ack":
+            log.info("设备消警 %s", cmd.get("id"))
+            return
+        if ev != "cmd":
+            log.debug("未知设备消息 %s", cmd)
+            return
+
+        kind = cmd.get("k") or cmd.get("cmd")
+        if kind == "notif.read":
+            self.notify.mark_read()
+            log.info("设备请求：通知全部已读")
+        elif kind == "notif.clear":
+            self.notify.clear()
+            log.info("设备请求：清空通知缓存")
+        elif kind == "news.refresh":
+            log.info("设备请求：刷新资讯")
+            threading.Thread(target=self._refresh_feeds, name="feeds-refresh",
+                             daemon=True).start()
+        elif kind == "news.open":
+            nid = cmd.get("id")
+            detail = self.feeds.detail(int(nid)) if isinstance(nid, int) else None
+            if detail:
+                self.link.send_json(detail)
+                log.info("按需下发资讯正文 #%s（%d 字）", nid, len(detail.get("body") or ""))
+            else:
+                self.link.send_json({"v": 2, "kind": "news.detail", "id": nid,
+                                     "title": "内容不可用", "body": "这条资讯的正文没能取到，稍后再试。"})
+        elif kind == "page":
+            log.info("设备切到页面 %s", cmd.get("p"))
+
+    def _refresh_feeds(self):
+        try:
+            self.feeds.refresh_news()
+            self.feeds.refresh_weather()
+        except Exception:
+            log.warning("手动刷新资讯失败", exc_info=True)
 
     def _on_notification(self, item):
         log.info("新通知 %s · %s", item.get("app"), item.get("title"))
@@ -532,6 +606,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/notifications/clear":
                 self.svc.clear_notifications()
                 return self._send({"ok": True, "count": 0})
+
+            if path == "/api/news/refresh":
+                threading.Thread(target=self.svc._refresh_feeds, name="feeds-refresh",
+                                 daemon=True).start()
+                return self._send({"ok": True})
 
             if path == "/api/reconnect":
                 self.svc.reconnect()

@@ -139,8 +139,35 @@ bool vibe_board_clock(char *out, size_t len)
     return false;
 }
 
-int vibe_board_battery(bool *charging)
+bool vibe_board_datetime(struct tm *out)
 {
+    if (!out) return false;
+    const time_t now = time(nullptr);
+    if (now < 1704067200) return false;          // 2024-01-01 之前视为未校准
+    return localtime_r(&now, out) != nullptr;
+}
+
+int vibe_pref_get(const char *key, int def)
+{
+    nvs_handle_t nvs;
+    int8_t value = 0;
+    if (nvs_open("vibe", NVS_READONLY, &nvs) != ESP_OK) return def;
+    esp_err_t err = nvs_get_i8(nvs, key, &value);
+    nvs_close(nvs);
+    return err == ESP_OK ? (int)value : def;
+}
+
+void vibe_pref_set(const char *key, int value)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("vibe", NVS_READWRITE, &nvs) != ESP_OK) return;
+    if (nvs_set_i8(nvs, key, (int8_t)(value ? 1 : 0)) == ESP_OK) {
+        nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+}
+
+int vibe_board_battery(bool *charging){
     if (charging) *charging = false;
     if (!s_pmu_ok) return -1;
 

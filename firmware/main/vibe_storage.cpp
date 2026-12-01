@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "ff.h"
 
 static const char *TAG = "vibe.storage";
 static const char *LAST = "/sdcard/last.jsn";
@@ -34,6 +35,27 @@ bool vibe_storage_mount(void)
     esp_err_t err = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &config, &s_card);
     if (err != ESP_OK) ESP_LOGI(TAG, "SD 卡不可用: %s", esp_err_to_name(err));
     return err == ESP_OK;
+}
+
+bool vibe_storage_ready(void)
+{
+    return s_card != nullptr;
+}
+
+void vibe_storage_space(uint64_t *total_mb, uint64_t *free_mb)
+{
+    if (total_mb) *total_mb = 0;
+    if (free_mb) *free_mb = 0;
+    if (!s_card) return;
+    const uint64_t total = (uint64_t)s_card->csd.capacity * s_card->csd.sector_size;
+    uint64_t free_bytes = 0;
+    FATFS *fs = nullptr;
+    DWORD fre_clust = 0;
+    if (f_getfree("0:", &fre_clust, &fs) == FR_OK && fs) {
+        free_bytes = (uint64_t)fre_clust * fs->csize * 512;
+    }
+    if (total_mb) *total_mb = total / (1024ULL * 1024ULL);
+    if (free_mb) *free_mb = free_bytes / (1024ULL * 1024ULL);
 }
 
 bool vibe_storage_load(char *buffer, size_t capacity, VibeSnapshot *out)

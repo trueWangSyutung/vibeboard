@@ -13,3 +13,15 @@ bool vibe_bus_get(VibeSnapshot *out, int64_t *last_rx_ms, uint32_t *packets);
 
 // 链路是否存活（3 秒内收到过合法报文）
 bool vibe_link_alive(void);
+
+// 向 PC 回传一行 JSON：设备上的操作（全部已读 / 刷新资讯 / 打开正文 / 消警）
+bool vibe_link_send(const char *json);
+
+// 便捷封装：{"ev":"cmd","k":"notif.read"}；id < 0 时不带 id 字段
+void vibe_link_cmd(const char *key, int id);
+
+// 消警回执：{"ev":"ack","id":"..."}
+void vibe_link_ack(const char *id);
+
+// 取按需下发的资讯正文；at_ms 返回到达时刻（单调时钟毫秒）
+bool vibe_bus_detail(VibeNewsDetail *out, int64_t *at_ms);
