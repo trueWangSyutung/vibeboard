@@ -18,6 +18,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Windows 上 stdout 默认是 cp1252（尤其是 CI 的英文 runner），
+# 直接 print 中文会抛 UnicodeEncodeError 把整个打包判失败。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 PC = Path(__file__).resolve().parent.parent
 DIST = PC / "dist"
 BUILD = PC / "build"
